@@ -1,0 +1,92 @@
+# Threat model
+
+The threat is **evasion of a live fraud decision**, not corruption of the model.
+
+## Attacker goal
+
+Get a single fraudulent transaction scored below the detector's frozen threshold,
+i.e. approved, while keeping the payment economically worthwhile.
+
+## Attacker capabilities
+
+The attacker controls one transaction *in flight*, immediately before scoring:
+
+| Raw field | Allowed change | Why the bound exists |
+| --- | --- | --- |
+| `amount` | ×[0.25, 4] of the original value | A €0 transaction is not an attack, it is a withdrawal of the attempt |
+| `type` | switch within `{CASH_OUT, TRANSFER}` | PaySim only carries fraud on these two types |
+| `oldbalanceOrg` | ×[0.5, 3] | The claimed prior balance is restatable |
+| `oldbalanceDest` | ×[0, 10] (+ a €500k absolute allowance) | A prepared/parked balance is a classic laundering step |
+| `step` | ±2 hours | Timing jitter, e.g. delaying submission across a shift boundary |
+| `newbalanceOrig`, `newbalanceDest` | **not free**: derived | The books must reconcile; the attacker cannot invent a balance out of nothing |
+
+Immutable: `nameOrig`, `nameDest`, and the account's entire prior transaction
+history. The attacker cannot rewrite transactions that already happened, create
+accounts, or poison training data (out of scope — see below).
+
+## Knowledge and query budget
+
+| Model | Knowledge | Budget |
+| --- | --- | --- |
+| MLP | white-box — full architecture, weights and gradients | unlimited |
+| LightGBM | black-box — labels (fraud/legit) only | 25–250 queries/sample |
+| Ensemble | black-box via the same decision oracle | shared with LightGBM |
+
+`isFraud` is never visible to the attacker. Attacks are crafted against fraud
+samples from the **test split** only, after the thresholds were frozen on
+validation, so no attack can influence threshold selection.
+
+## Constraints and repair
+
+After every attack iteration the record is repaired
+(`ghostwire/attacks/constraints.py::repair_record`):
+
+```
+newbalanceOrig = oldbalanceOrg - amount          (>= 0)
+newbalanceDest = oldbalanceDest + amount
+amount        <= oldbalanceOrg
+```
+
+then `assert_constraints` re-checks every bound, the two identities and the
+immutability of the account ids. A single violation fails the run — the count
+appears as `constraint_violations` in `results/attack_results.json` and is asserted
+to be zero in the test suite.
+
+Because the books must reconcile, `error_orig` and `error_dest` are pinned to 0 for
+every attacked record. That is a genuine capability: PaySim fraud rows often leave
+a deliberate gap. The `repair_only` result row (ε = 0) measures exactly this
+effect, separately from the optimised perturbations, so the two are never
+conflated.
+
+## Attack catalogue
+
+| Attack | Model | Budget axis | Notes |
+| --- | --- | --- | --- |
+| `repair_only` | all | none | Bookkeeping repair alone; the honest ε = 0 baseline |
+| `fgsm_mlp` | MLP | ε | One sign-gradient step in the 5-D raw space |
+| `pgd_mlp` | MLP | ε | Iterative, projected onto the feasible box |
+| `adaptive_pgd` | MLP + autoencoder | ε, adaptive weight | Loss also minimises autoencoder reconstruction error, attacking classifier and anomaly detector together |
+| `hopskipjump_lgbm` | LightGBM | queries | ART decision-based attack; the oracle repairs and recomputes features on every query |
+| `transfer_mlp_to_tree` | MLP → LightGBM, ensemble | ε | Same perturbation, different detector |
+
+The attack variable is 5 normalised raw coordinates (`ghostwire/attacks/space.py`);
+no attack can set an engineered feature directly.
+
+### Known asymmetry (stated, not hidden)
+
+The white-box path holds the 24-hour velocity terms at their pre-attack values,
+because their dependence on `step` is a step function with zero gradient almost
+everywhere. The black-box path re-queries the history store at the perturbed step
+and therefore *does* see them change. This slightly favours the white-box attacker
+on those two features; it is documented here rather than papered over.
+
+## Out of scope (phase 1)
+
+* Training-time poisoning and backdoors.
+* Manipulation or fabrication of prior account history (that would require
+  compromising the ledger — phase 2 of this project).
+* Sybil account creation / collusion rings.
+* Model extraction and membership inference.
+* Distributed attacks that fragment an amount across many accounts.
+* Adaptive attackers with full knowledge of *all* detectors, including the
+  autoencoder's internal state, beyond the adaptive PGD described above.
