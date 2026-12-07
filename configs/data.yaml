@@ -1,0 +1,28 @@
+# Dataset acquisition, storage and time-aware splitting.
+seed: 1337
+
+dataset:
+  name: paysim1
+  kaggle_ref: ealaxi/paysim1
+  csv_filename: PS_20174392719_1491204439457_log.csv
+  # PaySim Mobile Money Transactions (6,362,620 rows, steps 1..743, one step = one hour).
+  expected_rows: 6362620
+
+paths:
+  raw_csv: data/raw/paysim.csv
+  features_parquet: data/processed/features.parquet
+  history_npz: data/processed/history.npz
+  results_dir: results
+  models_dir: models_store
+
+split:
+  # Time-aware split on the `step` column. Cut points are derived from row quantiles
+  # of the step distribution, so the split is always train < val < test in time and
+  # no transaction is ever shuffled across a boundary.
+  train_fraction: 0.70
+  val_fraction: 0.15
+  min_rows_per_split: 100
+
+features:
+  # History window (in steps == hours) for the rolling velocity features.
+  velocity_window_steps: 24

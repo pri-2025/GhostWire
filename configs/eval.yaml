@@ -1,0 +1,23 @@
+# Evaluation configuration.
+seed: 1337
+
+metrics:
+  # Operating points where recall is reported (fraction of legitimate traffic).
+  fpr_points: [0.01, 0.001]
+  # PR/ROC curves are downsampled to this many points for plotting.
+  curve_points: 500
+
+cost:
+  # Configurable business cost model, used to pick the frozen threshold on validation.
+  # Cost of a false alarm = analyst review time. Cost of a miss = the amount that
+  # leaves the building (per-sample), capped so one whale cannot dominate selection.
+  review_cost: 8.0
+  missed_fraud_cost: amount
+  missed_fraud_cost_cap: 100000.0
+
+threshold:
+  # Frozen on the validation split, never re-tuned on test.
+  strategy: min_expected_cost
+  # Extra operating points persisted for the analysis (same val-only fitting).
+  also_report:
+    - recall_at_fpr: 0.001

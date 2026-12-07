@@ -1,0 +1,53 @@
+# All model hyperparameters live here. No hyperparameters in code.
+seed: 1337
+
+training:
+  # CPU-friendly caps. Fraud rows are always kept in full; the caps only subsample
+  # the legitimate majority for the neural models. Reported in every manifest.
+  mlp_max_rows: 1200000
+  autoencoder_max_rows: 600000
+  iforest_max_rows: 400000
+  ensemble_subsample_rows: 400000
+
+lgbm:
+  n_estimators: 600
+  learning_rate: 0.05
+  num_leaves: 48
+  min_child_samples: 200
+  subsample: 0.9
+  subsample_freq: 1
+  colsample_bytree: 0.9
+  reg_lambda: 1.0
+  n_jobs: 0
+  deterministic: true
+  force_col_wise: true
+
+mlp:
+  hidden_dims: [64, 32]
+  dropout: 0.2
+  lr: 0.002
+  weight_decay: 0.0001
+  batch_size: 4096
+  epochs: 12
+  focal_gamma: 2.0
+  focal_alpha: 0.75
+
+autoencoder:
+  hidden_dims: [32, 12]
+  lr: 0.002
+  batch_size: 2048
+  epochs: 12
+  latent_dim: 12
+
+isolation_forest:
+  n_estimators: 200
+  max_samples: 0.5
+  contamination: auto
+
+ensemble:
+  # Relative weights for the standardized detector scores (legit-only calibration).
+  weights:
+    lgbm: 0.55
+    mlp: 0.15
+    autoencoder: 0.20
+    isolation_forest: 0.10

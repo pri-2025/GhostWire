@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Data (never committed; see docs/DATA.md)
+data/raw/
+data/processed/
+data/*.csv
+*.csv
+*.zip
+
+# Model artifacts
+models_store/
+
+# Synthetic CI runs (never reportable)
+.synthetic_run/
+
+# Results: JSON/plots are regenerable and ignored; generated markdown tables are kept
+results/*
+!results/*.md
+!results/**/*.md
+
+# Local secrets
+.env
+.kaggle/
+kaggle.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

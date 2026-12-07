@@ -1,0 +1,95 @@
+# Threat model for single-transaction evasion at scoring time.
+#
+# The attacker controls ONE transaction in flight. They may restate numeric fields
+# and pick a different transaction type, but the account identities and the account's
+# prior transaction history are fixed. Every perturbed record is repaired so that the
+# books balance; derived features are then recomputed from the raw fields.
+#
+# Nothing in this file is visible to the detection code path. It is read only by
+# ghostwire.attacks and ghostwire.eval.
+
+name: single_transaction_evasion
+description: >
+  Evasion-only, per-record, query-limited attacker that restates the raw fields of
+  one fraudulent transaction so it is scored below the frozen detection threshold.
+
+attacker_knowledge:
+  whitebox_models: [mlp]          # gradients available
+  blackbox_models: [lgbm, ensemble]
+  query_budget_per_sample: 250
+  training_data_access: false
+
+# Raw (pre-feature) fields the attacker may change, with hard bounds.
+# `ratio` bounds are relative to the original value.
+mutable:
+  amount:
+    ratio: [0.25, 4.0]
+    absolute_min: 1.0
+    note: Transaction size. Bounded so the attacker cannot simply zero the amount.
+  type:
+    allowed: [CASH_OUT, TRANSFER]
+    note: PaySim only carries fraud on CASH_OUT and TRANSFER.
+  oldbalanceOrg:
+    ratio: [0.5, 3.0]
+    note: Claimed origin balance before the transfer.
+  oldbalanceDest:
+    ratio: [0.0, 10.0]
+    absolute_delta: 500000.0
+    note: Claimed destination balance before the transfer.
+  step:
+    shift: [-2, 2]
+    note: Timing jitter in hours (bounded); shifts the cyclical time features.
+
+# Raw fields that must not change (used for assertions during attack evaluation).
+immutable:
+  - nameOrig
+  - nameDest
+
+# Post-perturbation repair rules. Applied after every attack iteration and asserted
+# before a perturbed record is scored, so derived consistency features are honest.
+consistency:
+  - name: orig_books
+    equation: newbalanceOrig == oldbalanceOrg - amount
+    clamp: newbalanceOrig >= 0
+  - name: dest_books
+    equation: newbalanceDest == oldbalanceDest + amount
+  - name: amount_vs_balance
+    equation: amount <= oldbalanceOrg
+
+# Derived features recomputed from the repaired raw record (never perturbed directly).
+recomputed_features:
+  - log_amount
+  - error_orig
+  - error_dest
+  - amount_to_orig_balance
+  - log_orig_balance
+  - log_dest_balance
+  - hour_sin
+  - hour_cos
+  - log_gap
+  - prior_count_24h
+  - log_prior_amount_24h
+
+# Normalised attack budget. PGD/FGSM operate on these coordinates and are projected
+# back into the feasible box above after every step.
+budget:
+  epsilon_grid: [0.05, 0.1, 0.2, 0.35]
+  pgd_steps: 12
+  pgd_step_size: 0.02
+  adaptive_weights: [0.5]        # weight on the autoencoder term in the adaptive loss
+  fgsm: true
+
+blackbox:
+  # HopSkipJump query budget per sample; results are reported as ASR vs budget.
+  query_budgets: [25, 50, 100, 250]
+
+transfer:
+  craft_on: mlp
+  evaluate_on: [lgbm, ensemble]
+
+out_of_scope:
+  - poisoning / training-time attacks
+  - manipulation of prior account history
+  - sybil account creation
+  - model extraction
+  - label-level attacks (isFraud is never visible to the attacker)
