@@ -81,7 +81,9 @@ budget:
 
 blackbox:
   # HopSkipJump query budget per sample; results are reported as ASR vs budget.
-  query_budgets: [25, 50, 100, 250]
+  # Trimmed to 100 for CPU-only runs: the 250-query point projected to several hours
+  # at 300 samples. `n_fraud` in attack_results.json records the sample size used.
+  query_budgets: [25, 50, 100]
 
 transfer:
   craft_on: mlp
