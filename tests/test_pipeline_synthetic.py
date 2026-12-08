@@ -59,7 +59,11 @@ def test_attack_suite_produces_consistent_results(tiny_store, prepared) -> None:
         assert "repair_only" in attacks, target
         assert "pgd_mlp" in attacks, target
         for point in record["points"]:
-            assert 0.0 <= point["asr_detected"] <= 1.0, (target, point["attack"])
+            if point["detected_before"] == 0:
+                # Honest denominator: a detector that caught nothing has no ASR.
+                assert point["asr_detected"] != point["asr_detected"], (target, point["attack"])
+            else:
+                assert 0.0 <= point["asr_detected"] <= 1.0, (target, point["attack"])
             assert 0.0 <= point["asr_all"] <= 1.0
             assert point["n_fraud"] > 0
             assert point["constraint_violations"] == 0, (

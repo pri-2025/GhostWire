@@ -31,7 +31,10 @@ from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.paths import ensure_dir, project_path
 
-TARGETS: tuple[str, ...] = ("lgbm", "autoencoder", "isolation_forest", "ensemble")
+#: Detectors whose thresholded decision is attacked. The MLP is both a target and the
+#: surrogate the white-box attacks differentiate through, so its own ASR is the
+#: upper bound on what the gradient attacks can achieve.
+TARGETS: tuple[str, ...] = ("lgbm", "mlp", "autoencoder", "isolation_forest", "ensemble")
 
 
 @dataclass
@@ -161,7 +164,7 @@ def run_attacks(
     results_dir: str | Path | None = None,
     seed: int = 1337,
     dataset_name: str = "paysim1",
-    blackbox_max_samples: int = 300,
+    blackbox_max_samples: int | None = None,
 ) -> dict[str, Any]:
     """Run the full attack suite and write ``results/attack_results.json``."""
     torch.manual_seed(seed)

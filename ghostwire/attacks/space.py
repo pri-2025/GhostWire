@@ -62,6 +62,10 @@ class AttackSpace:
         self.step_hi = self.step + self.tm.step_shift[1]
         self.allowed_types = self.tm.allowed_types
         self.n_types = len(self.allowed_types)
+        # ``to_dict("records")`` costs milliseconds on a few thousand rows and the
+        # black-box oracle decodes one point per query, so it is built once here.
+        # ``repair_record`` copies the rows it repairs, so sharing them is safe.
+        self._records: list[dict[str, Any]] = self.records.to_dict("records")
 
     # ------------------------------------------------------------------ encode
     def encode_origin(self) -> np.ndarray:
@@ -101,7 +105,7 @@ class AttackSpace:
         from ghostwire.attacks.constraints import repair_record
 
         u = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
-        originals = self.records.to_dict("records")
+        originals = self._records
         records: list[dict[str, Any]] = []
         for row, point in enumerate(u):
             original = originals[row]
@@ -199,7 +203,7 @@ class AttackSpace:
 
     def originals(self) -> list[dict[str, Any]]:
         """Original raw records (deep-copied dicts)."""
-        return [dict(record) for record in self.records.to_dict("records")]
+        return [dict(record) for record in self._records]
 
     def bounds_summary(self) -> dict[str, Any]:
         """Documentation-friendly description of the feasible set."""

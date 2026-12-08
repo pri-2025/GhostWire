@@ -18,7 +18,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="configs/threat_model.yaml")
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--synthetic", action="store_true")
-    parser.add_argument("--blackbox-samples", type=int, default=300)
+    parser.add_argument(
+        "--blackbox-samples",
+        type=int,
+        default=0,
+        help="cap the black-box fraud sample (0 = all test frauds, the published setting)",
+    )
     args = parser.parse_args(argv)
 
     threat_cfg = load_config(args.config)
@@ -39,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         results_dir=results_dir,
         seed=seed,
         dataset_name="synthetic-ci-fixture" if args.synthetic else data_cfg["dataset"]["name"],
-        blackbox_max_samples=args.blackbox_samples,
+        blackbox_max_samples=args.blackbox_samples or None,
     )
     for target, record in payload["targets"].items():
         best = max(
