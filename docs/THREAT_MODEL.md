@@ -29,8 +29,13 @@ accounts, or poison training data (out of scope — see below).
 | Model | Knowledge | Budget |
 | --- | --- | --- |
 | MLP | white-box — full architecture, weights and gradients | unlimited |
-| LightGBM | black-box — labels (fraud/legit) only | 25–250 queries/sample |
+| LightGBM | black-box — labels (fraud/legit) only | 25–100 nominal per sample |
 | Ensemble | black-box via the same decision oracle | shared with LightGBM |
+
+The black-box budget is ART's `max_eval`, which applies *per iteration*, so the
+measured spend is much higher than the label (107 queries/sample at the 25 setting,
+~1,400 at 100). Every reported point carries both the label and the measured
+`queries_per_sample`; only the measured number is a real attacker cost.
 
 `isFraud` is never visible to the attacker. Attacks are crafted against fraud
 samples from the **test split** only, after the thresholds were frozen on

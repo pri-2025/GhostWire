@@ -81,13 +81,18 @@ def render_attack_tables(payload: dict[str, Any]) -> dict[str, str]:
     """Markdown tables describing attack success rates."""
     summary = payload["targets"]
     rows = [
-        "| Target | Attack | Budget | ASR (detected frauds) | ASR (all frauds) | Detected before |",
-        "| --- | --- | --- | ---: | ---: | ---: |",
+        "| Target | Attack | Budget | Queries / sample | ASR (detected frauds) "
+        "| ASR (all frauds) | Detected before |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
     ]
     for target, record in summary.items():
         for point in record["points"]:
+            # ART's per-iteration ``max_eval`` overshoots the nominal budget, so the
+            # measured query count is reported next to the configured one.
+            measured = point.get("queries_per_sample")
             rows.append(
                 f"| {target} | {point['attack']} | {point['budget']} | "
+                f"{f'{measured:,.0f}' if measured else '—'} | "
                 f"{_fmt_pct(point['asr_detected'])} | {_fmt_pct(point['asr_all'])} | "
                 f"{point['detected_before']:,} / {point['n_fraud']:,} |"
             )
