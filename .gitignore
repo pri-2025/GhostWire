@@ -25,15 +25,21 @@ models_store/
 # Synthetic CI runs (never reportable)
 .synthetic_run/
 
-# Results: JSON/plots are regenerable and ignored; generated markdown tables are kept
+# Results: JSON/plots are regenerable and ignored; generated markdown tables are kept.
+# The directory itself must be re-included before its *.md files can be.
 results/*
 !results/*.md
-!results/**/*.md
+!results/tables/
+!results/tables/*.md
 
 # Local secrets
 .env
 .kaggle/
 kaggle.json
+
+# Local logs
+*.log
+.pipeline.log
 
 # OS / editor
 .DS_Store
