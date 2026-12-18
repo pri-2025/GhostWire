@@ -40,6 +40,15 @@ mutable:
     shift: [-2, 2]
     note: Timing jitter in hours (bounded); shifts the cyclical time features.
 
+# Fraud-utility constraint: an "evasion" only counts when the attacker still steals
+# most of the money in the same draining transaction type. When enabled, the attack
+# space itself is restricted to these bounds, so crafted records satisfy both the
+# threat model and the utility floor (checked by assert_constraints).
+fraud_utility:
+  enabled: true
+  min_amount_ratio: 0.8     # keep >= 80% of the original amount
+  keep_original_type: true  # keep the original draining type (CASH_OUT/TRANSFER)
+
 # Raw fields that must not change (used for assertions during attack evaluation).
 immutable:
   - nameOrig

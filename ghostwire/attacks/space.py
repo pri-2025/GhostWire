@@ -52,16 +52,33 @@ class AttackSpace:
         self.old_org = self.records["oldbalanceOrg"].to_numpy(dtype=np.float64)
         self.old_dest = self.records["oldbalanceDest"].to_numpy(dtype=np.float64)
         self.step = self.records["step"].to_numpy(dtype=np.float64)
-        self.amount_lo = np.maximum(self.tm.amount_abs_min, self.tm.amount_ratio[0] * self.amount)
-        self.amount_hi = self.tm.amount_ratio[1] * self.amount
         self.old_org_lo = self.tm.old_org_ratio[0] * self.old_org
         self.old_org_hi = np.maximum(self.tm.old_org_ratio[1] * self.old_org, 1e-9)
+        amount_min_ratio = self.tm.amount_ratio[0]
+        self.utility_feasible = np.ones(self.n, dtype=bool)
+        if self.tm.min_amount_ratio is not None:
+            floor = self.tm.min_amount_ratio * self.amount
+            self.utility_feasible = floor <= self.old_org_hi + 1e-6
+            self.amount_lo = np.maximum(self.tm.amount_abs_min, amount_min_ratio * self.amount)
+            self.amount_lo = np.where(
+                self.utility_feasible, np.maximum(self.amount_lo, floor), self.amount_lo
+            )
+        else:
+            self.amount_lo = np.maximum(
+                self.tm.amount_abs_min, amount_min_ratio * self.amount
+            )
+        self.amount_hi = self.tm.amount_ratio[1] * self.amount
         self.old_dest_lo = self.tm.old_dest_ratio[0] * self.old_dest
         self.old_dest_hi = self.tm.old_dest_ratio[1] * self.old_dest + self.tm.old_dest_abs_delta
         self.step_lo = self.step + self.tm.step_shift[0]
         self.step_hi = self.step + self.tm.step_shift[1]
         self.allowed_types = self.tm.allowed_types
         self.n_types = len(self.allowed_types)
+        self.keep_original_type = bool(self.tm.keep_original_type)
+        self._origin_types = self.records["type"].astype(str).to_numpy()
+        self._origin_type_indices = np.array(
+            [TXN_TYPES.index(str(t)) for t in self._origin_types], dtype=np.int64
+        )
         # ``to_dict("records")`` costs milliseconds on a few thousand rows and the
         # black-box oracle decodes one point per query, so it is built once here.
         # ``repair_record`` copies the rows it repairs, so sharing them is safe.
@@ -76,9 +93,14 @@ class AttackSpace:
         u[:, 2] = self._encode_linear(self.old_dest, self.old_dest_lo, self.old_dest_hi)
         types = self.records["type"].astype(str).to_numpy()
         for index, txn_type in enumerate(self.allowed_types):
-            u[types == txn_type, 3] = (
-                index / (self.n_types - 1) if self.n_types > 1 else 0.5
-            )
+            if self.keep_original_type:
+                u[types == txn_type, 3] = (
+                    index / (self.n_types - 1) if self.n_types > 1 else 0.5
+                )
+            else:
+                u[types == txn_type, 3] = (
+                    index / (self.n_types - 1) if self.n_types > 1 else 0.5
+                )
         u[:, 4] = self._encode_linear(self.step, self.step_lo, self.step_hi)
         return u
 
@@ -114,6 +136,12 @@ class AttackSpace:
         original = self._records[row]
         records: list[dict[str, Any]] = []
         for point in u:
+            if self.keep_original_type:
+                txn_type = str(original["type"])
+            else:
+                txn_type = self.allowed_types[
+                    min(int(round(point[3] * (self.n_types - 1))), self.n_types - 1)
+                ]
             candidate = {
                 "amount": float(
                     np.exp(np.log(max(self.amount_lo[row], 1e-9))
@@ -127,8 +155,7 @@ class AttackSpace:
                     self.old_dest_lo[row]
                     + point[2] * (self.old_dest_hi[row] - self.old_dest_lo[row])
                 ),
-                "type": self.allowed_types[min(int(round(point[3] * (self.n_types - 1))),
-                                               self.n_types - 1)],
+                "type": txn_type,
                 "step": float(
                     self.step_lo[row] + point[4] * (self.step_hi[row] - self.step_lo[row])
                 ),
@@ -164,7 +191,7 @@ class AttackSpace:
         old_org = self._tensor(self.old_org_lo, float_dtype) * torch.exp(
             u[:, 1] * self._tensor(self._log_spans(self.old_org_lo, self.old_org_hi), float_dtype)
         )
-        amount = torch.minimum(amount, old_org)
+        amount = torch.minimum(amount, self._tensor(self.old_org_hi, float_dtype))
         old_org = torch.maximum(old_org, amount)
         old_dest = self._tensor(self.old_dest_lo, float_dtype) + u[:, 2] * self._tensor(
             self.old_dest_hi - self.old_dest_lo, float_dtype
@@ -178,7 +205,11 @@ class AttackSpace:
         if not continuous_step:
             step = torch.round(step)
 
-        onehot = self._type_interpolation(u[:, 3], float_dtype)
+        if self.keep_original_type:
+            eye = torch.eye(len(TXN_TYPES), dtype=float_dtype)
+            onehot = eye[torch.as_tensor(self._origin_type_indices, dtype=torch.long)]
+        else:
+            onehot = self._type_interpolation(u[:, 3], float_dtype)
         return RawBatch(
             amount=amount,
             step=step,
@@ -228,5 +259,7 @@ class AttackSpace:
             "old_dest_ratio": list(self.tm.old_dest_ratio),
             "step_shift": list(self.tm.step_shift),
             "allowed_types": list(self.allowed_types),
+            "min_amount_ratio": self.tm.min_amount_ratio,
+            "keep_original_type": self.keep_original_type,
             "n_dims": N_DIMS,
         }

@@ -180,3 +180,5 @@ def inject_readme_section(readme_text: str, section: str) -> str:
     head, _, rest = readme_text.partition(README_START)
     _, _, tail = rest.partition(README_END)
     return f"{head}{README_START}\n{section}\n{README_END}{tail}"
+
+

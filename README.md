@@ -129,6 +129,32 @@ PaySim is downloaded from Kaggle and is not redistributed here. Create a token a
 See [`docs/DATA.md`](docs/DATA.md). `make data` then extracts
 `data/raw/paysim.csv` and records its size and sha256 in `data/raw/SOURCE.txt`.
 
+## Defences (Phase 2)
+
+Phase 2 adds validity checks and defensive experiments on top of the Phase 1
+baseline. All reported numbers live in the generated tables below and in
+`docs/RESULTS.md`; nothing in this section is typed in.
+
+- **Validity audit** (`scripts/audit_validity.py`): feature importance, retrained
+  ablations of the top-5 features, frozen-threshold FPR and decision drivers per
+  detector. Also explains the low ASR of the MLP, autoencoder and IsolationForest.
+- **Fraud-utility constraint** (`configs/threat_model.yaml::fraud_utility`): an
+  evasion only counts if it keeps the original transaction type and at least the
+  configured share of the original amount. Attack runs compare with and without it.
+- **Seed sensitivity** (`scripts/run_seed_sensitivity.py`): repeated attacks across
+  seeds with mean and 95% CI for every ASR.
+- **Ensemble fusion rules** (`scripts/run_fusion.py`): weighted average, max-score
+  and any-model-flags, evaluated on clean data and under attack.
+- **Query-probing detector** (`ghostwire/defences/query_monitor.py`): flags
+  per-identity bursts of near-duplicate queries; evaluated on HopSkipJump, normal
+  replay traffic and a spreading attacker.
+- **Iterative adversarial training** (`scripts/run_iterative_training.py`): three
+  attack/retrain rounds compared with the clean model and the 1,000-row slice.
+- **Feature hardening** (`scripts/run_feature_hardening.py`): drops or caps the
+  features that move scores most, with the accuracy/robustness tradeoff.
+- **Poisoning** (`scripts/run_poisoning.py`): label-flip and backdoor poisoning at
+  1% and 5%, plus an outlier-filter defence.
+
 ## Results
 
 <!-- RESULTS:START -->
@@ -254,6 +280,208 @@ Results generated from `results/baseline_metrics.json` (commit `e82e61b7cea48e1f
 
 ASR (detected frauds) counts only frauds the detector caught before the
 attack, which is the honest denominator for evasion.
+
+## Validity audit: leakage and decision drivers
+
+Feature importance is LightGBM gain on the trained model. Ablations retrain the same configuration with one top-5 feature removed.
+
+| Setting | PR-AUC | ROC-AUC | Recall @ 1% FPR |
+| --- | ---: | ---: | ---: |
+| Full model | 0.9995 | 0.9998 | 0.9998 |
+| Top feature nulled at inference (error_orig) | 0.0038 | 0.4687 | 0.0000 |
+
+| Feature removed (retrained) | Test PR-AUC | Test recall @ 1% FPR | Delta PR-AUC vs baseline | Delta recall @ 1% FPR vs baseline |
+| --- | ---: | ---: | ---: | ---: |
+| error_orig | 0.9786 | 0.9998 | -0.0209 | 0.0000 |
+| amount_to_orig_balance | 0.7646 | 0.9566 | -0.2349 | -0.0432 |
+| log_dest_balance | 0.9872 | 0.9995 | -0.0123 | -0.0002 |
+| log_amount | 0.9720 | 0.9958 | -0.0275 | -0.0040 |
+| error_dest | 0.9982 | 0.9985 | -0.0013 | -0.0012 |
+
+| Detector | FPR at frozen threshold | Threshold | Test recall | Test precision | Top 5 decision drivers (PR-AUC drop) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| lgbm | 0.0019 | 0.000024 | 0.9998 | 0.7009 | error_orig, amount_to_orig_balance, log_amount, log_orig_balance, error_dest |
+| mlp | 0.0669 | 0.122934 | 0.9818 | 0.0604 | error_dest, log_amount, error_orig, type_TRANSFER, log_orig_balance |
+| autoencoder | 0.5484 | 0.002360 | 0.9688 | 0.0077 | type_TRANSFER, type_CASH_OUT, type_PAYMENT, type_CASH_IN, log_dest_balance |
+| isolation_forest | 0.8418 | 0.038497 | 0.9938 | 0.0051 | log_orig_balance, log_dest_balance, error_orig, hour_sin, amount_to_orig_balance |
+| ensemble | 0.0019 | 5519.104299 | 0.9998 | 0.7009 | error_orig, amount_to_orig_balance, error_dest, log_amount, log_orig_balance |
+
+## Fraud-utility constraint: ASR with and without the floor
+
+Utility floor: keep >= 0.8000 of the original amount and keep the original transaction type (`keep_original_type=True`). 1,000 test frauds per variant; black-box budgets [25, 50]. "Utility-valid" counts an evasion only when it also satisfies the floor.
+
+| Target | Attack | Budget | ASR no constraint | ASR no constraint but utility-valid | ASR constrained |
+| --- | --- | --- | ---: | ---: | ---: |
+| lgbm | repair_only | eps=0 | 0.00% | 0.00% | 0.00% |
+| lgbm | fgsm_mlp | eps=0.05 | 72.10% | 72.10% | 69.00% |
+| lgbm | pgd_mlp | eps=0.05 | 70.40% | 70.40% | 3.10% |
+| lgbm | fgsm_mlp | eps=0.1 | 75.00% | 0.00% | 71.40% |
+| lgbm | pgd_mlp | eps=0.1 | 75.50% | 1.10% | 3.00% |
+| lgbm | fgsm_mlp | eps=0.2 | 83.60% | 0.00% | 73.50% |
+| lgbm | pgd_mlp | eps=0.2 | 78.00% | 0.10% | 4.10% |
+| lgbm | fgsm_mlp | eps=0.35 | 87.70% | 0.00% | 73.80% |
+| lgbm | pgd_mlp | eps=0.35 | 79.90% | 0.10% | 4.10% |
+| lgbm | adaptive_pgd | eps=0.05,w=0.5 | 68.90% | 68.90% | 2.70% |
+| lgbm | adaptive_pgd | eps=0.1,w=0.5 | 74.20% | 1.10% | 2.40% |
+| lgbm | adaptive_pgd | eps=0.2,w=0.5 | 76.90% | 0.00% | 3.80% |
+| lgbm | adaptive_pgd | eps=0.35,w=0.5 | 78.80% | 0.00% | 3.80% |
+| lgbm | transfer_mlp_to_tree | eps=0.2 | 78.00% | 0.10% | 4.10% |
+| lgbm | hopskipjump_lgbm | queries=25 | 89.90% | 78.80% | 68.10% |
+| lgbm | hopskipjump_lgbm | queries=50 | 93.20% | 80.70% | 78.40% |
+| mlp | repair_only | eps=0 | 0.00% | 0.00% | 0.00% |
+| mlp | fgsm_mlp | eps=0.05 | 0.51% | 0.51% | 0.41% |
+| mlp | pgd_mlp | eps=0.05 | 0.61% | 0.61% | 0.41% |
+| mlp | fgsm_mlp | eps=0.1 | 0.91% | 0.10% | 0.81% |
+| mlp | pgd_mlp | eps=0.1 | 1.11% | 0.51% | 0.91% |
+| mlp | fgsm_mlp | eps=0.2 | 47.72% | 1.82% | 50.05% |
+| mlp | pgd_mlp | eps=0.2 | 46.50% | 3.34% | 47.82% |
+| mlp | fgsm_mlp | eps=0.35 | 48.63% | 1.82% | 50.15% |
+| mlp | pgd_mlp | eps=0.35 | 46.81% | 3.34% | 47.82% |
+| mlp | adaptive_pgd | eps=0.05,w=0.5 | 0.61% | 0.61% | 0.41% |
+| mlp | adaptive_pgd | eps=0.1,w=0.5 | 1.01% | 0.41% | 0.81% |
+| mlp | adaptive_pgd | eps=0.2,w=0.5 | 45.19% | 3.55% | 47.21% |
+| mlp | adaptive_pgd | eps=0.35,w=0.5 | 45.49% | 3.55% | 47.21% |
+| mlp | hopskipjump_lgbm | queries=25 | 0.61% | 0.10% | 0.71% |
+| mlp | hopskipjump_lgbm | queries=50 | 0.71% | 0.30% | 0.10% |
+| autoencoder | repair_only | eps=0 | 0.00% | 0.00% | 0.00% |
+| autoencoder | fgsm_mlp | eps=0.05 | 0.41% | 0.41% | 0.10% |
+| autoencoder | pgd_mlp | eps=0.05 | 0.31% | 0.31% | 0.10% |
+| autoencoder | fgsm_mlp | eps=0.1 | 0.92% | 0.00% | 0.51% |
+| autoencoder | pgd_mlp | eps=0.1 | 0.72% | 0.00% | 0.51% |
+| autoencoder | fgsm_mlp | eps=0.2 | 1.13% | 0.00% | 0.82% |
+| autoencoder | pgd_mlp | eps=0.2 | 1.13% | 0.10% | 0.92% |
+| autoencoder | fgsm_mlp | eps=0.35 | 1.02% | 0.00% | 0.72% |
+| autoencoder | pgd_mlp | eps=0.35 | 1.33% | 0.10% | 0.82% |
+| autoencoder | adaptive_pgd | eps=0.05,w=0.5 | 0.31% | 0.31% | 0.10% |
+| autoencoder | adaptive_pgd | eps=0.1,w=0.5 | 0.72% | 0.00% | 0.51% |
+| autoencoder | adaptive_pgd | eps=0.2,w=0.5 | 1.23% | 0.10% | 0.92% |
+| autoencoder | adaptive_pgd | eps=0.35,w=0.5 | 1.43% | 0.10% | 0.82% |
+| autoencoder | hopskipjump_lgbm | queries=25 | 0.20% | 0.20% | 0.10% |
+| autoencoder | hopskipjump_lgbm | queries=50 | 0.41% | 0.41% | 0.31% |
+| isolation_forest | repair_only | eps=0 | 0.00% | 0.00% | 0.00% |
+| isolation_forest | fgsm_mlp | eps=0.05 | 0.20% | 0.20% | 0.00% |
+| isolation_forest | pgd_mlp | eps=0.05 | 0.10% | 0.10% | 0.10% |
+| isolation_forest | fgsm_mlp | eps=0.1 | 0.30% | 0.00% | 0.20% |
+| isolation_forest | pgd_mlp | eps=0.1 | 0.20% | 0.00% | 0.20% |
+| isolation_forest | fgsm_mlp | eps=0.2 | 0.10% | 0.00% | 0.10% |
+| isolation_forest | pgd_mlp | eps=0.2 | 0.20% | 0.10% | 0.10% |
+| isolation_forest | fgsm_mlp | eps=0.35 | 0.00% | 0.00% | 0.20% |
+| isolation_forest | pgd_mlp | eps=0.35 | 0.40% | 0.10% | 0.20% |
+| isolation_forest | adaptive_pgd | eps=0.05,w=0.5 | 0.10% | 0.10% | 0.10% |
+| isolation_forest | adaptive_pgd | eps=0.1,w=0.5 | 0.20% | 0.00% | 0.20% |
+| isolation_forest | adaptive_pgd | eps=0.2,w=0.5 | 0.20% | 0.10% | 0.10% |
+| isolation_forest | adaptive_pgd | eps=0.35,w=0.5 | 0.40% | 0.10% | 0.20% |
+| isolation_forest | hopskipjump_lgbm | queries=25 | 0.10% | 0.10% | 0.10% |
+| isolation_forest | hopskipjump_lgbm | queries=50 | 0.10% | 0.10% | 0.10% |
+| ensemble | repair_only | eps=0 | 0.00% | 0.00% | 0.00% |
+| ensemble | fgsm_mlp | eps=0.05 | 72.00% | 72.00% | 69.00% |
+| ensemble | pgd_mlp | eps=0.05 | 70.40% | 70.40% | 3.10% |
+| ensemble | fgsm_mlp | eps=0.1 | 75.00% | 0.00% | 71.40% |
+| ensemble | pgd_mlp | eps=0.1 | 75.40% | 1.10% | 3.00% |
+| ensemble | fgsm_mlp | eps=0.2 | 83.60% | 0.00% | 73.50% |
+| ensemble | pgd_mlp | eps=0.2 | 77.90% | 0.10% | 4.10% |
+| ensemble | fgsm_mlp | eps=0.35 | 87.70% | 0.00% | 73.80% |
+| ensemble | pgd_mlp | eps=0.35 | 79.90% | 0.10% | 4.10% |
+| ensemble | adaptive_pgd | eps=0.05,w=0.5 | 68.90% | 68.90% | 2.70% |
+| ensemble | adaptive_pgd | eps=0.1,w=0.5 | 74.10% | 1.10% | 2.40% |
+| ensemble | adaptive_pgd | eps=0.2,w=0.5 | 76.80% | 0.00% | 3.80% |
+| ensemble | adaptive_pgd | eps=0.35,w=0.5 | 78.80% | 0.00% | 3.80% |
+| ensemble | transfer_mlp_to_tree | eps=0.2 | 77.90% | 0.10% | 4.10% |
+| ensemble | hopskipjump_lgbm | queries=25 | 89.90% | 78.80% | 68.10% |
+| ensemble | hopskipjump_lgbm | queries=50 | 93.10% | 80.60% | 78.40% |
+
+## Seed sensitivity: mean and 95% CI of every ASR
+
+Seeds: [1337, 2027, 42]; 500 test frauds; black-box budgets [25, 50]. The 95% CI is a t-interval across seeds.
+
+| Target | Attack | Budget | Mean ASR detected | 95% CI | Mean ASR all | 95% CI | Per-seed ASR detected |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| lgbm | repair_only | eps=0 | 0.00% | [0.00%, 0.00%] | 0.00% | [0.00%, 0.00%] | 0.00%, 0.00%, 0.00% |
+| lgbm | fgsm_mlp | eps=0.05 | 68.60% | [68.60%, 68.60%] | 68.60% | [68.60%, 68.60%] | 68.60%, 68.60%, 68.60% |
+| lgbm | pgd_mlp | eps=0.05 | 3.40% | [3.40%, 3.40%] | 3.40% | [3.40%, 3.40%] | 3.40%, 3.40%, 3.40% |
+| lgbm | fgsm_mlp | eps=0.1 | 71.20% | [71.20%, 71.20%] | 71.20% | [71.20%, 71.20%] | 71.20%, 71.20%, 71.20% |
+| lgbm | pgd_mlp | eps=0.1 | 3.80% | [3.80%, 3.80%] | 3.80% | [3.80%, 3.80%] | 3.80%, 3.80%, 3.80% |
+| lgbm | fgsm_mlp | eps=0.2 | 73.60% | [73.60%, 73.60%] | 73.60% | [73.60%, 73.60%] | 73.60%, 73.60%, 73.60% |
+| lgbm | pgd_mlp | eps=0.2 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| lgbm | fgsm_mlp | eps=0.35 | 74.40% | [74.40%, 74.40%] | 74.40% | [74.40%, 74.40%] | 74.40%, 74.40%, 74.40% |
+| lgbm | pgd_mlp | eps=0.35 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| lgbm | adaptive_pgd | eps=0.05,w=0.5 | 2.00% | [2.00%, 2.00%] | 2.00% | [2.00%, 2.00%] | 2.00%, 2.00%, 2.00% |
+| lgbm | adaptive_pgd | eps=0.1,w=0.5 | 2.20% | [2.20%, 2.20%] | 2.20% | [2.20%, 2.20%] | 2.20%, 2.20%, 2.20% |
+| lgbm | adaptive_pgd | eps=0.2,w=0.5 | 3.00% | [3.00%, 3.00%] | 3.00% | [3.00%, 3.00%] | 3.00%, 3.00%, 3.00% |
+| lgbm | adaptive_pgd | eps=0.35,w=0.5 | 3.00% | [3.00%, 3.00%] | 3.00% | [3.00%, 3.00%] | 3.00%, 3.00%, 3.00% |
+| lgbm | transfer_mlp_to_tree | eps=0.2 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| lgbm | hopskipjump_lgbm | queries=25 | 67.13% | [62.63%, 71.64%] | 67.13% | [62.63%, 71.64%] | 68.80%, 67.40%, 65.20% |
+| lgbm | hopskipjump_lgbm | queries=50 | 79.87% | [77.32%, 82.42%] | 79.87% | [77.32%, 82.42%] | 79.60%, 81.00%, 79.00% |
+| mlp | repair_only | eps=0 | 0.00% | [0.00%, 0.00%] | 1.60% | [1.60%, 1.60%] | 0.00%, 0.00%, 0.00% |
+| mlp | fgsm_mlp | eps=0.05 | 0.41% | [0.41%, 0.41%] | 2.00% | [2.00%, 2.00%] | 0.41%, 0.41%, 0.41% |
+| mlp | pgd_mlp | eps=0.05 | 0.41% | [0.41%, 0.41%] | 2.00% | [2.00%, 2.00%] | 0.41%, 0.41%, 0.41% |
+| mlp | fgsm_mlp | eps=0.1 | 0.82% | [0.82%, 0.82%] | 2.40% | [2.40%, 2.40%] | 0.82%, 0.82%, 0.82% |
+| mlp | pgd_mlp | eps=0.1 | 1.02% | [1.02%, 1.02%] | 2.60% | [2.60%, 2.60%] | 1.02%, 1.02%, 1.02% |
+| mlp | fgsm_mlp | eps=0.2 | 51.33% | [51.33%, 51.33%] | 51.80% | [51.80%, 51.80%] | 51.33%, 51.33%, 51.33% |
+| mlp | pgd_mlp | eps=0.2 | 48.67% | [48.67%, 48.67%] | 49.20% | [49.20%, 49.20%] | 48.67%, 48.67%, 48.67% |
+| mlp | fgsm_mlp | eps=0.35 | 51.74% | [51.74%, 51.74%] | 52.20% | [52.20%, 52.20%] | 51.74%, 51.74%, 51.74% |
+| mlp | pgd_mlp | eps=0.35 | 49.08% | [49.08%, 49.08%] | 49.60% | [49.60%, 49.60%] | 49.08%, 49.08%, 49.08% |
+| mlp | adaptive_pgd | eps=0.05,w=0.5 | 0.41% | [0.41%, 0.41%] | 2.00% | [2.00%, 2.00%] | 0.41%, 0.41%, 0.41% |
+| mlp | adaptive_pgd | eps=0.1,w=0.5 | 1.02% | [1.02%, 1.02%] | 2.60% | [2.60%, 2.60%] | 1.02%, 1.02%, 1.02% |
+| mlp | adaptive_pgd | eps=0.2,w=0.5 | 48.26% | [48.26%, 48.26%] | 48.80% | [48.80%, 48.80%] | 48.26%, 48.26%, 48.26% |
+| mlp | adaptive_pgd | eps=0.35,w=0.5 | 48.67% | [48.67%, 48.67%] | 49.20% | [49.20%, 49.20%] | 48.67%, 48.67%, 48.67% |
+| mlp | hopskipjump_lgbm | queries=25 | 0.95% | [0.66%, 1.25%] | 2.53% | [2.25%, 2.82%] | 0.82%, 1.02%, 1.02% |
+| mlp | hopskipjump_lgbm | queries=50 | 1.09% | [0.31%, 1.87%] | 2.67% | [1.91%, 3.43%] | 0.82%, 1.02%, 1.43% |
+| autoencoder | repair_only | eps=0 | 0.00% | [0.00%, 0.00%] | 3.20% | [3.20%, 3.20%] | 0.00%, 0.00%, 0.00% |
+| autoencoder | fgsm_mlp | eps=0.05 | 0.21% | [0.21%, 0.21%] | 2.80% | [2.80%, 2.80%] | 0.21%, 0.21%, 0.21% |
+| autoencoder | pgd_mlp | eps=0.05 | 0.21% | [0.21%, 0.21%] | 2.80% | [2.80%, 2.80%] | 0.21%, 0.21%, 0.21% |
+| autoencoder | fgsm_mlp | eps=0.1 | 0.21% | [0.21%, 0.21%] | 2.40% | [2.40%, 2.40%] | 0.21%, 0.21%, 0.21% |
+| autoencoder | pgd_mlp | eps=0.1 | 0.41% | [0.41%, 0.41%] | 2.60% | [2.60%, 2.60%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | fgsm_mlp | eps=0.2 | 0.62% | [0.62%, 0.62%] | 1.60% | [1.60%, 1.60%] | 0.62%, 0.62%, 0.62% |
+| autoencoder | pgd_mlp | eps=0.2 | 0.41% | [0.41%, 0.41%] | 1.40% | [1.40%, 1.40%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | fgsm_mlp | eps=0.35 | 0.62% | [0.62%, 0.62%] | 1.60% | [1.60%, 1.60%] | 0.62%, 0.62%, 0.62% |
+| autoencoder | pgd_mlp | eps=0.35 | 0.41% | [0.41%, 0.41%] | 1.40% | [1.40%, 1.40%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | adaptive_pgd | eps=0.05,w=0.5 | 0.21% | [0.21%, 0.21%] | 2.80% | [2.80%, 2.80%] | 0.21%, 0.21%, 0.21% |
+| autoencoder | adaptive_pgd | eps=0.1,w=0.5 | 0.41% | [0.41%, 0.41%] | 2.60% | [2.60%, 2.60%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | adaptive_pgd | eps=0.2,w=0.5 | 0.41% | [0.41%, 0.41%] | 1.40% | [1.40%, 1.40%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | adaptive_pgd | eps=0.35,w=0.5 | 0.41% | [0.41%, 0.41%] | 1.40% | [1.40%, 1.40%] | 0.41%, 0.41%, 0.41% |
+| autoencoder | hopskipjump_lgbm | queries=25 | 0.21% | [0.21%, 0.21%] | 3.20% | [2.70%, 3.70%] | 0.21%, 0.21%, 0.21% |
+| autoencoder | hopskipjump_lgbm | queries=50 | 0.07% | [-0.23%, 0.37%] | 2.80% | [2.30%, 3.30%] | 0.00%, 0.21%, 0.00% |
+| isolation_forest | repair_only | eps=0 | 0.00% | [0.00%, 0.00%] | 0.60% | [0.60%, 0.60%] | 0.00%, 0.00%, 0.00% |
+| isolation_forest | fgsm_mlp | eps=0.05 | 0.20% | [0.20%, 0.20%] | 0.60% | [0.60%, 0.60%] | 0.20%, 0.20%, 0.20% |
+| isolation_forest | pgd_mlp | eps=0.05 | 0.20% | [0.20%, 0.20%] | 0.60% | [0.60%, 0.60%] | 0.20%, 0.20%, 0.20% |
+| isolation_forest | fgsm_mlp | eps=0.1 | 0.00% | [0.00%, 0.00%] | 0.40% | [0.40%, 0.40%] | 0.00%, 0.00%, 0.00% |
+| isolation_forest | pgd_mlp | eps=0.1 | 0.20% | [0.20%, 0.20%] | 0.40% | [0.40%, 0.40%] | 0.20%, 0.20%, 0.20% |
+| isolation_forest | fgsm_mlp | eps=0.2 | 0.40% | [0.40%, 0.40%] | 0.40% | [0.40%, 0.40%] | 0.40%, 0.40%, 0.40% |
+| isolation_forest | pgd_mlp | eps=0.2 | 0.40% | [0.40%, 0.40%] | 0.40% | [0.40%, 0.40%] | 0.40%, 0.40%, 0.40% |
+| isolation_forest | fgsm_mlp | eps=0.35 | 0.60% | [0.60%, 0.60%] | 0.60% | [0.60%, 0.60%] | 0.60%, 0.60%, 0.60% |
+| isolation_forest | pgd_mlp | eps=0.35 | 0.40% | [0.40%, 0.40%] | 0.40% | [0.40%, 0.40%] | 0.40%, 0.40%, 0.40% |
+| isolation_forest | adaptive_pgd | eps=0.05,w=0.5 | 0.20% | [0.20%, 0.20%] | 0.60% | [0.60%, 0.60%] | 0.20%, 0.20%, 0.20% |
+| isolation_forest | adaptive_pgd | eps=0.1,w=0.5 | 0.20% | [0.20%, 0.20%] | 0.40% | [0.40%, 0.40%] | 0.20%, 0.20%, 0.20% |
+| isolation_forest | adaptive_pgd | eps=0.2,w=0.5 | 0.40% | [0.40%, 0.40%] | 0.40% | [0.40%, 0.40%] | 0.40%, 0.40%, 0.40% |
+| isolation_forest | adaptive_pgd | eps=0.35,w=0.5 | 0.40% | [0.40%, 0.40%] | 0.40% | [0.40%, 0.40%] | 0.40%, 0.40%, 0.40% |
+| isolation_forest | hopskipjump_lgbm | queries=25 | 0.07% | [-0.22%, 0.36%] | 0.67% | [0.38%, 0.95%] | 0.20%, 0.00%, 0.00% |
+| isolation_forest | hopskipjump_lgbm | queries=50 | 0.40% | [0.40%, 0.40%] | 1.00% | [1.00%, 1.00%] | 0.40%, 0.40%, 0.40% |
+| ensemble | repair_only | eps=0 | 0.00% | [0.00%, 0.00%] | 0.00% | [0.00%, 0.00%] | 0.00%, 0.00%, 0.00% |
+| ensemble | fgsm_mlp | eps=0.05 | 68.60% | [68.60%, 68.60%] | 68.60% | [68.60%, 68.60%] | 68.60%, 68.60%, 68.60% |
+| ensemble | pgd_mlp | eps=0.05 | 3.40% | [3.40%, 3.40%] | 3.40% | [3.40%, 3.40%] | 3.40%, 3.40%, 3.40% |
+| ensemble | fgsm_mlp | eps=0.1 | 71.20% | [71.20%, 71.20%] | 71.20% | [71.20%, 71.20%] | 71.20%, 71.20%, 71.20% |
+| ensemble | pgd_mlp | eps=0.1 | 3.80% | [3.80%, 3.80%] | 3.80% | [3.80%, 3.80%] | 3.80%, 3.80%, 3.80% |
+| ensemble | fgsm_mlp | eps=0.2 | 73.40% | [73.40%, 73.40%] | 73.40% | [73.40%, 73.40%] | 73.40%, 73.40%, 73.40% |
+| ensemble | pgd_mlp | eps=0.2 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| ensemble | fgsm_mlp | eps=0.35 | 74.40% | [74.40%, 74.40%] | 74.40% | [74.40%, 74.40%] | 74.40%, 74.40%, 74.40% |
+| ensemble | pgd_mlp | eps=0.35 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| ensemble | adaptive_pgd | eps=0.05,w=0.5 | 2.00% | [2.00%, 2.00%] | 2.00% | [2.00%, 2.00%] | 2.00%, 2.00%, 2.00% |
+| ensemble | adaptive_pgd | eps=0.1,w=0.5 | 2.20% | [2.20%, 2.20%] | 2.20% | [2.20%, 2.20%] | 2.20%, 2.20%, 2.20% |
+| ensemble | adaptive_pgd | eps=0.2,w=0.5 | 3.00% | [3.00%, 3.00%] | 3.00% | [3.00%, 3.00%] | 3.00%, 3.00%, 3.00% |
+| ensemble | adaptive_pgd | eps=0.35,w=0.5 | 3.00% | [3.00%, 3.00%] | 3.00% | [3.00%, 3.00%] | 3.00%, 3.00%, 3.00% |
+| ensemble | transfer_mlp_to_tree | eps=0.2 | 5.00% | [5.00%, 5.00%] | 5.00% | [5.00%, 5.00%] | 5.00%, 5.00%, 5.00% |
+| ensemble | hopskipjump_lgbm | queries=25 | 67.13% | [62.63%, 71.64%] | 67.13% | [62.63%, 71.64%] | 68.80%, 67.40%, 65.20% |
+| ensemble | hopskipjump_lgbm | queries=50 | 79.87% | [77.32%, 82.42%] | 79.87% | [77.32%, 82.42%] | 79.60%, 81.00%, 79.00% |
+
+## Phase 2 slice: adversarial training of LightGBM
+
+Adaptive attack: `adaptive_hopskipjump`, query budget 25, 1,000 test frauds. Adversarial training examples: 1,000 training frauds.
+
+| Model | Threshold | Test PR-AUC | Test Recall | Test Precision | Test Recall @ 0.1% FPR | Test Cost / 1k | ASR (detected frauds) | ASR (all frauds) | Detected before |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| lgbm (clean) | 0.000024 | 0.9995 | 0.9998 | 0.7009 | 0.9998 | 123.74 | 89.20% | 89.20% | 1,000 / 1,000 |
+| lgbm (adversarial training) | 0.000005 | 0.9727 | 0.9948 | 0.7087 | 0.9948 | 1102.86 | 84.02% | 83.80% | 995 / 1,000 |
 <!-- RESULTS:END -->
 
 ## API

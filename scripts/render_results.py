@@ -16,7 +16,18 @@ from ghostwire.eval.render import (
     inject_readme_section,
     render_attack_tables,
     render_baseline_tables,
+    render_defence_table,
     render_readme_section,
+)
+from ghostwire.eval.render_phase2 import (
+    render_fusion_table,
+    render_hardening_table,
+    render_iterative_table,
+    render_monitor_table,
+    render_poisoning_table,
+    render_seed_table,
+    render_utility_table,
+    render_validity_tables,
 )
 from ghostwire.paths import ensure_dir, project_path
 
@@ -50,6 +61,35 @@ def main(argv: list[str] | None = None) -> int:
             (tables_dir / filename).write_text(markdown, encoding="utf-8")
 
     section = render_readme_section(baseline, attacks)
+
+    phase2_specs: list[tuple[str, Any]] = [
+        ("validity_results.json", render_validity_tables),
+        ("utility_attack_results.json", render_utility_table),
+        ("seed_sensitivity_results.json", render_seed_table),
+        ("fusion_results.json", render_fusion_table),
+        ("query_monitor_results.json", render_monitor_table),
+        ("iterative_training_results.json", render_iterative_table),
+        ("feature_hardening_results.json", render_hardening_table),
+        ("poisoning_results.json", render_poisoning_table),
+    ]
+    extra_sections: list[str] = []
+    for filename, renderer in phase2_specs:
+        payload = _read_if_present(results_dir / filename)
+        if payload is None:
+            continue
+        for table_name, markdown in renderer(payload).items():
+            (tables_dir / table_name).write_text(markdown, encoding="utf-8")
+            extra_sections.append(markdown.strip())
+
+    defence = _read_if_present(results_dir / "defence_results.json")
+    if defence is not None:
+        markdown = render_defence_table(defence)
+        (tables_dir / "defence_results.md").write_text(markdown, encoding="utf-8")
+        extra_sections.append(markdown.strip())
+
+    if extra_sections:
+        section = section + "\n\n" + "\n\n".join(extra_sections)
+
     docs_results = project_path("docs", "RESULTS.md")
     docs_results.write_text(
         "# Ghostwire results\n\n"

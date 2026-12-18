@@ -85,9 +85,31 @@ everywhere. The black-box path re-queries the history store at the perturbed ste
 and therefore *does* see them change. This slightly favours the white-box attacker
 on those two features; it is documented here rather than papered over.
 
+## Fraud-utility constraint (phase 2)
+
+The `fraud_utility` block in `configs/threat_model.yaml` restricts the attack space:
+a crafted record must keep the original draining transaction type when
+`keep_original_type` is true, and keep at least `min_amount_ratio` of the original
+amount. `assert_constraints` checks both, and the attack-space bounds enforce them
+so every crafted point is feasible. Rows where the floor cannot be funded inside
+the originator-balance bounds are marked utility-infeasible and reported separately.
+`scripts/run_utility_attack.py` runs white-box and black-box attacks with the floor
+enabled and disabled on the same fraud sample, and reports both plain ASR and
+utility-valid ASR.
+
+## Defences evaluated in phase 2
+
+* Query-probing monitor (`ghostwire/defences/query_monitor.py`) keys on the source
+  account, keeps a sliding window of recent queries in standardised feature space,
+  and blocks or degrades responses once a query has too many near-duplicates.
+* Iterative adversarial training, feature hardening and poisoning with an
+  outlier-filter defence are measured in `results/*.json` and rendered in
+  `docs/RESULTS.md`.
+
 ## Out of scope (phase 1)
 
-* Training-time poisoning and backdoors.
+* Training-time poisoning and backdoors (covered by the phase-2 poisoning study,
+  not by the phase-1 evasion guarantee).
 * Manipulation or fabrication of prior account history (that would require
   compromising the ledger — phase 2 of this project).
 * Sybil account creation / collusion rings.

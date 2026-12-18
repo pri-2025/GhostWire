@@ -36,6 +36,8 @@ class ThreatModel:
     pgd_step_size: float
     adaptive_weights: tuple[float, ...]
     query_budgets: tuple[int, ...]
+    min_amount_ratio: float | None = None
+    keep_original_type: bool = False
     seed: int = 1337
 
     @classmethod
@@ -48,6 +50,8 @@ class ThreatModel:
         budget = cfg["budget"]
         blackbox = cfg.get("blackbox", {})
         shift = mutable["step"]["shift"]
+        utility = cfg.get("fraud_utility", {}) or {}
+        utility_enabled = bool(utility.get("enabled", False))
         return cls(
             allowed_types=allowed,
             amount_ratio=tuple(float(v) for v in mutable["amount"]["ratio"]),
@@ -61,6 +65,14 @@ class ThreatModel:
             pgd_step_size=float(budget["pgd_step_size"]),
             adaptive_weights=tuple(float(v) for v in budget.get("adaptive_weights", [0.5])),
             query_budgets=tuple(int(v) for v in blackbox.get("query_budgets", [25, 50, 100])),
+            min_amount_ratio=(
+                float(utility["min_amount_ratio"])
+                if utility_enabled and utility.get("min_amount_ratio") is not None
+                else None
+            ),
+            keep_original_type=bool(utility.get("keep_original_type", False))
+            if utility_enabled
+            else False,
             seed=seed,
         )
 
@@ -76,9 +88,16 @@ def balance_bounds(original: dict[str, Any], tm: ThreatModel) -> dict[str, tuple
     amount = float(original["amount"])
     old_org = float(original["oldbalanceOrg"])
     old_dest = float(original["oldbalanceDest"])
+    min_ratio = tm.amount_ratio[0]
+    # The utility floor applies only when the originator balance can be raised
+    # enough (within its threat-model bounds) to fund it.
+    if tm.min_amount_ratio is not None and (
+        tm.min_amount_ratio * amount <= tm.old_org_ratio[1] * old_org + 1e-6
+    ):
+        min_ratio = max(min_ratio, tm.min_amount_ratio)
     return {
         "amount": (
-            max(tm.amount_abs_min, tm.amount_ratio[0] * amount),
+            max(tm.amount_abs_min, min_ratio * amount),
             tm.amount_ratio[1] * amount,
         ),
         "oldbalanceOrg": (tm.old_org_ratio[0] * old_org, tm.old_org_ratio[1] * old_org),
@@ -104,16 +123,23 @@ def repair_record(
     deliberate gap in the balances.
     """
     bounds = balance_bounds(original, tm)
-    old_org = _clamp(float(candidate["oldbalanceOrg"]), *bounds["oldbalanceOrg"])
+    old_org_hi = bounds["oldbalanceOrg"][1]
+    amount_hi = min(bounds["amount"][1], old_org_hi)
     amount = _clamp(
         float(candidate["amount"]),
-        min(bounds["amount"][0], old_org),
-        min(bounds["amount"][1], old_org),
+        min(bounds["amount"][0], amount_hi),
+        amount_hi,
     )
-    old_org = max(old_org, amount)  # the claimed balance must fund the transfer
+    old_org = _clamp(
+        max(float(candidate["oldbalanceOrg"]), amount),
+        bounds["oldbalanceOrg"][0],
+        old_org_hi,
+    )
     old_dest = _clamp(float(candidate["oldbalanceDest"]), *bounds["oldbalanceDest"])
     step = _clamp(float(candidate["step"]), *bounds["step"])
     txn_type = str(candidate["type"])
+    if tm.keep_original_type:
+        txn_type = str(original["type"])
     if txn_type not in tm.allowed_types:
         txn_type = tm.allowed_types[0]
 
@@ -154,6 +180,15 @@ def assert_constraints(
 
     if perturbed["type"] not in tm.allowed_types:
         raise ConstraintViolation(f"illegal transaction type {perturbed['type']!r}")
+    if tm.keep_original_type and perturbed["type"] != original["type"]:
+        raise ConstraintViolation("fraud-utility constraint: transaction type must not change")
+    if tm.min_amount_ratio is not None:
+        minimum = tm.min_amount_ratio * float(original["amount"])
+        feasible = minimum <= tm.old_org_ratio[1] * float(original["oldbalanceOrg"]) + tol
+        if feasible and float(perturbed["amount"]) < minimum - tol:
+            raise ConstraintViolation(
+                f"fraud-utility constraint: amount below {tm.min_amount_ratio:g} of original"
+            )
 
     for field in ("amount", "oldbalanceOrg", "oldbalanceDest"):
         value = float(perturbed[field])
