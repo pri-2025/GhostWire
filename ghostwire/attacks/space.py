@@ -100,15 +100,20 @@ class AttackSpace:
         return np.clip(np.where(np.abs(span) < 1e-9, 0.5, encoded), 0.0, 1.0).astype(np.float32)
 
     # ------------------------------------------------------------------ decode
-    def decode(self, u: np.ndarray) -> list[dict[str, Any]]:
-        """Decode to raw records (repaired, so constraints hold exactly)."""
+    def decode_for_row(self, u: np.ndarray, row: int) -> list[dict[str, Any]]:
+        """Decode candidate points that all belong to one original record.
+
+        The black-box oracle queries several perturbations of the same sample; each
+        must be repaired and bounded against *that* sample, not the batch position.
+        """
         from ghostwire.attacks.constraints import repair_record
 
         u = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
-        originals = self._records
+        if u.ndim == 1:
+            u = u[None, :]
+        original = self._records[row]
         records: list[dict[str, Any]] = []
-        for row, point in enumerate(u):
-            original = originals[row]
+        for point in u:
             candidate = {
                 "amount": float(
                     np.exp(np.log(max(self.amount_lo[row], 1e-9))
@@ -129,6 +134,16 @@ class AttackSpace:
                 ),
             }
             records.append(repair_record(candidate, original, self.tm))
+        return records
+
+    def decode(self, u: np.ndarray) -> list[dict[str, Any]]:
+        """Decode to raw records (repaired, so constraints hold exactly)."""
+        u = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+        if u.ndim == 1:
+            u = u[None, :]
+        records: list[dict[str, Any]] = []
+        for row in range(u.shape[0]):
+            records.extend(self.decode_for_row(u[row : row + 1], row))
         return records
 
     @staticmethod

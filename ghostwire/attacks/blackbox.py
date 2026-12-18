@@ -8,8 +8,10 @@ infeasible transaction, and the query budget is measured, not assumed.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -28,6 +30,13 @@ class QueryLog:
 
     queries: int = 0
     batches: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def add(self, queries: int, batches: int) -> None:
+        """Thread-safe counter update."""
+        with self._lock:
+            self.queries += queries
+            self.batches += batches
 
 
 def build_oracle(
@@ -36,21 +45,24 @@ def build_oracle(
     scorer: Callable[[np.ndarray], np.ndarray],
     threshold: float,
     log: QueryLog,
+    *,
+    row: int = 0,
 ) -> Any:
     """ART ``BlackBoxClassifier`` whose ``predict_fn`` decodes, repairs and scores.
 
-    Each call decodes the raw coordinates, repairs the books, recomputes every
-    derived feature through the causal history and applies the frozen threshold.
+    Each call decodes the raw coordinates of one attacked sample (``row``), repairs
+    the books, recomputes every derived feature through the causal history and
+    applies the frozen threshold. ART splits a query batch by ``batch_size``, so
+    every point in the batch belongs to the same original row.
     """
     from art.estimators.classification import BlackBoxClassifier
 
     def predict_fn(x: np.ndarray) -> np.ndarray:
         x = np.atleast_2d(np.asarray(x, dtype=np.float64))
-        records = space.decode(x)
+        records = space.decode_for_row(x, row)
         features = extractor(records)
         scores = np.asarray(scorer(features), dtype=np.float64)
-        log.queries += int(x.shape[0])
-        log.batches += 1
+        log.add(int(x.shape[0]), 1)
         positive = (scores >= threshold).astype(np.int64)
         return np.eye(N_CLASSES, dtype=np.float32)[positive]
 
@@ -71,35 +83,50 @@ def hopskipjump(
     threshold: float,
     query_budget: int,
     norm: int = 2,
+    workers: int = 1,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Attack every row of ``u_origin`` with a decision-based attack.
 
+    Each sample is attacked with its own oracle row, so repair, bounds and history
+    always belong to that sample. ``workers`` threads run samples concurrently.
     Returns the crafted coordinates and a diagnostics block with the measured query
     usage (total, mean per sample and the configured budget).
     """
     from art.attacks.evasion import HopSkipJump
 
     log = QueryLog()
-    classifier = build_oracle(space, extractor, scorer, threshold, log)
     init_eval = max(2, min(query_budget // 4, 20))
-    attack = HopSkipJump(
-        classifier=classifier,
-        batch_size=1,
-        targeted=False,
-        norm=norm,
-        max_iter=max(2, query_budget // 5),
-        max_eval=query_budget,
-        init_eval=init_eval,
-        init_size=min(max(init_eval, 4), query_budget),
-    )
     x = np.asarray(u_origin, dtype=np.float32)
-    y = np.ones(x.shape[0], dtype=np.int64)  # original class: fraud
-    adversarial = attack.generate(x=x, y=y)
-    adversarial = np.clip(np.asarray(adversarial, dtype=np.float64), 0.0, 1.0)
+
+    def run_row(row: int) -> np.ndarray:
+        classifier = build_oracle(space, extractor, scorer, threshold, log, row=row)
+        attack = HopSkipJump(
+            classifier=classifier,
+            batch_size=64,
+            targeted=False,
+            norm=norm,
+            verbose=False,  # progress bars can raise OSError on a closed Windows stream
+            max_iter=max(2, query_budget // 5),
+            max_eval=query_budget,
+            init_eval=init_eval,
+            init_size=min(max(init_eval, 4), query_budget),
+        )
+        y = np.ones(1, dtype=np.int64)  # original class: fraud
+        crafted = attack.generate(x=x[row : row + 1], y=y)
+        return np.asarray(crafted, dtype=np.float64)[0]
+
+    n_samples = x.shape[0]
+    if workers > 1 and n_samples > 1:
+        with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+            adversarial = np.stack(list(pool.map(run_row, range(n_samples))))
+    else:
+        adversarial = np.stack([run_row(row) for row in range(n_samples)])
+    adversarial = np.clip(adversarial, 0.0, 1.0)
     diagnostics = {
         "query_budget": query_budget,
         "queries_total": log.queries,
         "queries_per_sample": log.queries / max(x.shape[0], 1),
         "predict_batches": log.batches,
+        "workers": int(workers),
     }
     return adversarial, diagnostics

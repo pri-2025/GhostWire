@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from ghostwire.data.schema import TXN_TYPES
@@ -158,6 +159,63 @@ def record_to_raw_batch(records: list[dict[str, Any]]) -> RawBatch:
     )
 
 
+def feature_matrix_from_raw_batch(
+    records: list[dict[str, Any]],
+    constants: list[dict[str, float]],
+    *,
+    window: int = 24,
+) -> np.ndarray:
+    """Non-differentiable feature matrix (float64), mirroring :func:`raw_to_features`.
+
+    The black-box oracle calls this once per query, so it avoids torch tensor
+    construction and computes the same float64 math in NumPy.
+    """
+    n = len(records)
+    if n == 0:
+        return np.empty((0, len(FEATURE_ORDER)), dtype=np.float64)
+
+    def col(key: str) -> np.ndarray:
+        return np.fromiter((float(r[key]) for r in records), dtype=np.float64, count=n)
+
+    amount = np.maximum(col("amount"), 0.0)
+    step = col("step")
+    old_org = np.maximum(col("oldbalanceOrg"), 0.0)
+    new_org = col("newbalanceOrig")
+    old_dest = np.maximum(col("oldbalanceDest"), 0.0)
+    new_dest = col("newbalanceDest")
+    type_idx = np.fromiter(
+        (TXN_TYPES.index(str(r["type"])) for r in records), dtype=np.int64, count=n
+    )
+    onehot = np.eye(len(TXN_TYPES), dtype=np.float64)[type_idx]
+
+    def hcol(key: str) -> np.ndarray:
+        return np.fromiter((float(c[key]) for c in constants), dtype=np.float64, count=n)
+
+    is_new = hcol("is_new_account")
+    last_prior = hcol("last_prior_step")
+    gap = np.maximum(step - last_prior, 0.0)
+    feats: dict[str, np.ndarray] = {
+        "log_amount": np.log1p(amount),
+        "error_orig": old_org - amount - new_org,
+        "error_dest": old_dest + amount - new_dest,
+        "amount_to_orig_balance": amount / (old_org + 1.0),
+        "log_orig_balance": np.log1p(old_org),
+        "log_dest_balance": np.log1p(old_dest),
+        "hour_sin": np.sin(2.0 * np.pi * step / 24.0),
+        "hour_cos": np.cos(2.0 * np.pi * step / 24.0),
+        "log_gap": np.where(is_new > 0.5, 0.0, np.log1p(gap)),
+        "is_new_account": is_new,
+        "prior_count": hcol("prior_count"),
+        "log_prior_amount_sum": hcol("log_prior_amount_sum"),
+        "log_prior_amount_mean": hcol("log_prior_amount_mean"),
+        "prior_count_24h": hcol("prior_count_24h"),
+        "log_prior_amount_24h": hcol("log_prior_amount_24h"),
+    }
+    for j, txn_type in enumerate(TXN_TYPES):
+        feats[f"type_{txn_type}"] = onehot[:, j]
+    return np.stack([feats[name] for name in FEATURE_ORDER], axis=1)
+
+
 def features_from_raw_batch(
     records: list[dict[str, Any]],
     constants: list[dict[str, float]],
@@ -165,10 +223,7 @@ def features_from_raw_batch(
     window: int = 24,
 ) -> list[dict[str, float]]:
     """Non-differentiable convenience wrapper returning plain float dicts."""
-    raw = record_to_raw_batch(records)
-    hist = HistoryConstants.from_records(constants)
-    with torch.no_grad():
-        matrix = raw_to_features(raw, hist, window=window)
+    matrix = feature_matrix_from_raw_batch(records, constants, window=window)
     return [
         {name: float(matrix[i, j]) for j, name in enumerate(FEATURE_ORDER)}
         for i in range(matrix.shape[0])

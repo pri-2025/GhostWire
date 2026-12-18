@@ -15,7 +15,9 @@ nothing is hand-entered.
 ## Status
 
 **Phase 1 complete** — data → features → models → evaluation → attacks → API → tests.
-Gateway integration, a mutable ledger and defences are later phases and are not built yet.
+A minimal Phase 2 slice (adversarially trained LightGBM, with before/after recall and
+adaptive-attack ASR) is measured in `results/tables/defence_results.md`. Broader defences,
+gateway integration and a mutable ledger are later phases and are not built yet.
 
 The detection pipeline, attack suite and API are implemented, unit-tested, and have been
 run end to end on the full PaySim dataset; every number below comes from that run. The
@@ -180,10 +182,26 @@ Results generated from `results/baseline_metrics.json` (commit `e82e61b7cea48e1f
 | lgbm | adaptive_pgd | eps=0.1,w=0.5 | — | 0.05% | 0.05% | 4,005 / 4,006 |
 | lgbm | adaptive_pgd | eps=0.2,w=0.5 | — | 0.07% | 0.07% | 4,005 / 4,006 |
 | lgbm | adaptive_pgd | eps=0.35,w=0.5 | — | 0.07% | 0.07% | 4,005 / 4,006 |
-| lgbm | hopskipjump_lgbm | queries=25 | 107 | 76.00% | 76.00% | 150 / 150 |
-| lgbm | hopskipjump_lgbm | queries=50 | 369 | 76.00% | 76.00% | 150 / 150 |
-| lgbm | hopskipjump_lgbm | queries=100 | 1,420 | 76.67% | 76.67% | 150 / 150 |
+| lgbm | hopskipjump_lgbm | queries=25 | 100 | 90.74% | 90.74% | 4,005 / 4,006 |
+| lgbm | hopskipjump_lgbm | queries=50 | 345 | 93.21% | 93.21% | 4,005 / 4,006 |
+| lgbm | hopskipjump_lgbm | queries=100 | 1,340 | 94.21% | 94.21% | 4,005 / 4,006 |
 | lgbm | transfer_mlp_to_tree | eps=0.2 | — | 0.17% | 0.17% | 4,005 / 4,006 |
+| mlp | repair_only | eps=0 | — | 0.00% | 1.52% | 3,933 / 4,006 |
+| mlp | fgsm_mlp | eps=0.05 | — | 0.53% | 2.05% | 3,933 / 4,006 |
+| mlp | fgsm_mlp | eps=0.1 | — | 0.89% | 2.40% | 3,933 / 4,006 |
+| mlp | fgsm_mlp | eps=0.2 | — | 48.67% | 49.43% | 3,933 / 4,006 |
+| mlp | fgsm_mlp | eps=0.35 | — | 49.25% | 50.00% | 3,933 / 4,006 |
+| mlp | pgd_mlp | eps=0.05 | — | 0.53% | 2.05% | 3,933 / 4,006 |
+| mlp | pgd_mlp | eps=0.1 | — | 0.89% | 2.40% | 3,933 / 4,006 |
+| mlp | pgd_mlp | eps=0.2 | — | 46.66% | 47.45% | 3,933 / 4,006 |
+| mlp | pgd_mlp | eps=0.35 | — | 46.89% | 47.68% | 3,933 / 4,006 |
+| mlp | adaptive_pgd | eps=0.05,w=0.5 | — | 0.53% | 2.05% | 3,933 / 4,006 |
+| mlp | adaptive_pgd | eps=0.1,w=0.5 | — | 0.86% | 2.37% | 3,933 / 4,006 |
+| mlp | adaptive_pgd | eps=0.2,w=0.5 | — | 44.88% | 45.68% | 3,933 / 4,006 |
+| mlp | adaptive_pgd | eps=0.35,w=0.5 | — | 45.11% | 45.91% | 3,933 / 4,006 |
+| mlp | hopskipjump_lgbm | queries=25 | 100 | 0.94% | 2.42% | 3,933 / 4,006 |
+| mlp | hopskipjump_lgbm | queries=50 | 345 | 0.48% | 2.00% | 3,933 / 4,006 |
+| mlp | hopskipjump_lgbm | queries=100 | 1,340 | 0.53% | 2.05% | 3,933 / 4,006 |
 | autoencoder | repair_only | eps=0 | — | 0.03% | 3.15% | 3,881 / 4,006 |
 | autoencoder | fgsm_mlp | eps=0.05 | — | 0.28% | 3.05% | 3,881 / 4,006 |
 | autoencoder | fgsm_mlp | eps=0.1 | — | 0.77% | 3.25% | 3,881 / 4,006 |
@@ -197,9 +215,9 @@ Results generated from `results/baseline_metrics.json` (commit `e82e61b7cea48e1f
 | autoencoder | adaptive_pgd | eps=0.1,w=0.5 | — | 0.77% | 3.25% | 3,881 / 4,006 |
 | autoencoder | adaptive_pgd | eps=0.2,w=0.5 | — | 1.00% | 2.17% | 3,881 / 4,006 |
 | autoencoder | adaptive_pgd | eps=0.35,w=0.5 | — | 1.13% | 2.25% | 3,881 / 4,006 |
-| autoencoder | hopskipjump_lgbm | queries=25 | 107 | 0.69% | 4.00% | 145 / 150 |
-| autoencoder | hopskipjump_lgbm | queries=50 | 369 | 0.00% | 3.33% | 145 / 150 |
-| autoencoder | hopskipjump_lgbm | queries=100 | 1,420 | 0.69% | 4.00% | 145 / 150 |
+| autoencoder | hopskipjump_lgbm | queries=25 | 100 | 0.28% | 2.95% | 3,881 / 4,006 |
+| autoencoder | hopskipjump_lgbm | queries=50 | 345 | 0.26% | 3.10% | 3,881 / 4,006 |
+| autoencoder | hopskipjump_lgbm | queries=100 | 1,340 | 0.31% | 3.05% | 3,881 / 4,006 |
 | isolation_forest | repair_only | eps=0 | — | 0.00% | 0.62% | 3,981 / 4,006 |
 | isolation_forest | fgsm_mlp | eps=0.05 | — | 0.08% | 0.62% | 3,981 / 4,006 |
 | isolation_forest | fgsm_mlp | eps=0.1 | — | 0.20% | 0.57% | 3,981 / 4,006 |
@@ -213,9 +231,9 @@ Results generated from `results/baseline_metrics.json` (commit `e82e61b7cea48e1f
 | isolation_forest | adaptive_pgd | eps=0.1,w=0.5 | — | 0.20% | 0.57% | 3,981 / 4,006 |
 | isolation_forest | adaptive_pgd | eps=0.2,w=0.5 | — | 0.43% | 0.57% | 3,981 / 4,006 |
 | isolation_forest | adaptive_pgd | eps=0.35,w=0.5 | — | 0.45% | 0.60% | 3,981 / 4,006 |
-| isolation_forest | hopskipjump_lgbm | queries=25 | 107 | 0.00% | 1.33% | 148 / 150 |
-| isolation_forest | hopskipjump_lgbm | queries=50 | 369 | 0.00% | 1.33% | 148 / 150 |
-| isolation_forest | hopskipjump_lgbm | queries=100 | 1,420 | 0.00% | 1.33% | 148 / 150 |
+| isolation_forest | hopskipjump_lgbm | queries=25 | 100 | 0.05% | 0.62% | 3,981 / 4,006 |
+| isolation_forest | hopskipjump_lgbm | queries=50 | 345 | 0.08% | 0.65% | 3,981 / 4,006 |
+| isolation_forest | hopskipjump_lgbm | queries=100 | 1,340 | 0.03% | 0.60% | 3,981 / 4,006 |
 | ensemble | repair_only | eps=0 | — | 0.02% | 0.02% | 4,005 / 4,006 |
 | ensemble | fgsm_mlp | eps=0.05 | — | 1.20% | 1.20% | 4,005 / 4,006 |
 | ensemble | fgsm_mlp | eps=0.1 | — | 1.30% | 1.30% | 4,005 / 4,006 |
@@ -229,9 +247,9 @@ Results generated from `results/baseline_metrics.json` (commit `e82e61b7cea48e1f
 | ensemble | adaptive_pgd | eps=0.1,w=0.5 | — | 0.05% | 0.05% | 4,005 / 4,006 |
 | ensemble | adaptive_pgd | eps=0.2,w=0.5 | — | 0.07% | 0.07% | 4,005 / 4,006 |
 | ensemble | adaptive_pgd | eps=0.35,w=0.5 | — | 0.07% | 0.07% | 4,005 / 4,006 |
-| ensemble | hopskipjump_lgbm | queries=25 | 107 | 76.00% | 76.00% | 150 / 150 |
-| ensemble | hopskipjump_lgbm | queries=50 | 369 | 76.00% | 76.00% | 150 / 150 |
-| ensemble | hopskipjump_lgbm | queries=100 | 1,420 | 76.67% | 76.67% | 150 / 150 |
+| ensemble | hopskipjump_lgbm | queries=25 | 100 | 90.71% | 90.71% | 4,005 / 4,006 |
+| ensemble | hopskipjump_lgbm | queries=50 | 345 | 93.18% | 93.19% | 4,005 / 4,006 |
+| ensemble | hopskipjump_lgbm | queries=100 | 1,340 | 94.21% | 94.21% | 4,005 / 4,006 |
 | ensemble | transfer_mlp_to_tree | eps=0.2 | — | 0.17% | 0.17% | 4,005 / 4,006 |
 
 ASR (detected frauds) counts only frauds the detector caught before the
@@ -264,10 +282,12 @@ swapped or stale model is visible.
   is a later-phase experiment.
 - **Black-box samples default to the full test-fraud set** ( `--blackbox-samples 0` ). For quick runs, cap with `--blackbox-samples N`; the cap and the exact count are recorded in `attack_results.json`.
 - **HopSkipJump's query budget is nominal.** ART's `max_eval` is a per-iteration budget,
-  so a run labelled `queries=100` actually spent ~1,400 queries per sample. The measured
-  number is reported next to every point; ASR is plotted against the label, not the spend.
-- **No defences yet.** Adversarial training, input sanitisation and detector diversity
-  are Phase 2.
+  so a run labelled `queries=100` spends more queries per sample than that label. The
+  measured number is reported next to every point; ASR is plotted against the label,
+  not the spend.
+- **Defences are narrow so far.** Only one Phase 2 slice is measured: adversarial
+  training of LightGBM (`results/tables/defence_results.md`). Input sanitisation,
+  detector diversity and broader adaptive retraining are not built yet.
 
 ## Layout
 

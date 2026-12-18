@@ -46,7 +46,10 @@ class LGBMDetector(Detector):
         """Fraud probability from the boosted ensemble."""
         if self.model is None:
             raise RuntimeError("detector is not fitted")
-        return self.model.predict_proba(X)[:, 1].astype(np.float64)
+        # ``booster_.predict`` gives the same probabilities as ``predict_proba``
+        # without sklearn's per-call validation overhead, which dominates when the
+        # black-box oracle scores one candidate at a time.
+        return self.model.booster_.predict(X).astype(np.float64)
 
     def feature_importance(self) -> np.ndarray:
         """Split-count importance, for the model card."""

@@ -11,9 +11,8 @@ from typing import Any
 
 import numpy as np
 
-from ghostwire.features.differentiable import features_from_raw_batch
+from ghostwire.features.differentiable import feature_matrix_from_raw_batch
 from ghostwire.features.pipeline import HistoryStore
-from ghostwire.features.registry import FEATURE_ORDER
 
 
 class FeatureExtractor:
@@ -33,10 +32,8 @@ class FeatureExtractor:
     def __call__(self, records: list[dict[str, Any]]) -> np.ndarray:
         """Engineered feature matrix for ``records``."""
         constants = self.constants(records)
-        rows = features_from_raw_batch(records, constants, window=self.window)
-        return np.asarray(
-            [[row[name] for name in FEATURE_ORDER] for row in rows], dtype=np.float32
-        )
+        matrix = feature_matrix_from_raw_batch(records, constants, window=self.window)
+        return np.asarray(matrix, dtype=np.float32)
 
     def constants_batch(self, records: list[dict[str, Any]]) -> list[dict[str, float]]:
         """Alias used by the white-box path."""

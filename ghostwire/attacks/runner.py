@@ -81,9 +81,10 @@ def build_context(
     *,
     seed: int = 1337,
     max_samples: int | None = None,
+    split: str = "test",
 ) -> AttackContext:
     """Prepare the attack space and the pre-attack detection masks."""
-    fraud = select_fraud_rows(prepared, "test", max_samples)
+    fraud = select_fraud_rows(prepared, split, max_samples)
     if fraud.empty:
         raise RuntimeError("no fraud rows in the test split; cannot run attacks")
     tm = ThreatModel.from_config(threat_cfg, seed=seed)
@@ -96,8 +97,9 @@ def build_context(
     stored = prepared.features.loc[fraud["txn_id"].to_numpy(), list(FEATURE_ORDER)].to_numpy(
         dtype=np.float32
     )
+    active_targets = tuple(name for name in TARGETS if name in detectors)
     detected_before = {
-        name: detectors[name].score(stored) >= thresholds[name] for name in TARGETS
+        name: detectors[name].score(stored) >= thresholds[name] for name in active_targets
     }
     return AttackContext(
         prepared=prepared,
@@ -119,7 +121,7 @@ def score_coordinates(context: AttackContext, u: np.ndarray) -> dict[str, np.nda
     """Decode, re-extract features and score with every target detector."""
     records = context.space.decode(u)
     features = context.extractor(records)
-    return {name: context.detectors[name].score(features) for name in TARGETS}
+    return {name: context.detectors[name].score(features) for name in context.detected_before}
 
 
 def _point(
@@ -165,6 +167,7 @@ def run_attacks(
     seed: int = 1337,
     dataset_name: str = "paysim1",
     blackbox_max_samples: int | None = None,
+    blackbox_workers: int = 1,
 ) -> dict[str, Any]:
     """Run the full attack suite and write ``results/attack_results.json``."""
     torch.manual_seed(seed)
@@ -286,6 +289,7 @@ def run_attacks(
                     scorer=lgbm_scorer,
                     threshold=float(thresholds["lgbm"]),
                     query_budget=budget,
+                    workers=blackbox_workers,
                 )
             except Exception as error:  # noqa: BLE001 - reported, never hidden
                 diagnostics.setdefault("blackbox_errors", []).append(

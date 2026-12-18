@@ -24,6 +24,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="cap the black-box fraud sample (0 = all test frauds, the published setting)",
     )
+    parser.add_argument(
+        "--blackbox-workers",
+        type=int,
+        default=1,
+        help="threads used for the per-sample black-box attack loop",
+    )
     args = parser.parse_args(argv)
 
     threat_cfg = load_config(args.config)
@@ -45,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=seed,
         dataset_name="synthetic-ci-fixture" if args.synthetic else data_cfg["dataset"]["name"],
         blackbox_max_samples=args.blackbox_samples or None,
+        blackbox_workers=args.blackbox_workers,
     )
     for target, record in payload["targets"].items():
         best = max(
