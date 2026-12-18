@@ -1,0 +1,19 @@
+# Phase 2 minimum defensive slice: adversarial training for LightGBM.
+seed: 1337
+
+# Adversarial examples are crafted from training-split frauds with the same
+# black-box attack used for evaluation, then added to the LightGBM training set
+# with the fraud label (1). No test-split data is used for crafting.
+adversarial_training:
+  query_budget: 25
+  max_train_frauds: 1000   # 0 = all training frauds
+  workers: 6
+
+# One adaptive attack: HopSkipJump is re-run against whichever model is being
+# evaluated (clean or defended), so it cannot be satisfied by memorising the
+# training perturbations.
+adaptive_attack:
+  name: adaptive_hopskipjump
+  query_budget: 25
+  max_test_frauds: 1000    # 0 = all test frauds
+  workers: 6

@@ -119,6 +119,37 @@ def render_attack_tables(payload: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def render_defence_table(payload: dict[str, Any]) -> str:
+    """Markdown table comparing the clean and adversarially trained LightGBM."""
+    attack = payload["adaptive_attack"]
+    rows = [
+        "| Model | Threshold | Test PR-AUC | Test Recall | Test Precision "
+        "| Test Recall @ 0.1% FPR | Test Cost / 1k | ASR (detected frauds) "
+        "| ASR (all frauds) | Detected before |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, label in (("before", "lgbm (clean)"), ("after", "lgbm (adversarial training)")):
+        record = payload[key]
+        test = record["test"]
+        attack_record = record["attack"]
+        recall_fpr = test["recall_at_fpr"].get("0.001", {}).get("recall")
+        rows.append(
+            f"| {label} | {_fmt(record['threshold'], 6)} | {_fmt(test['pr_auc'])} "
+            f"| {_fmt(test['recall'])} | {_fmt(test['precision'])} "
+            f"| {_fmt(recall_fpr)} | {_fmt(test['cost_per_1k'], 2)} "
+            f"| {_fmt_pct(attack_record['asr_detected'])} "
+            f"| {_fmt_pct(attack_record['asr_all'])} "
+            f"| {attack_record['detected_before']:,} / {attack_record['n_fraud']:,} |"
+        )
+    header = (
+        f"## Phase 2 slice: adversarial training of LightGBM\n\n"
+        f"Adaptive attack: `{attack['name']}`, query budget {attack['query_budget']}, "
+        f"{attack['n_test_frauds']:,} test frauds. Adversarial training examples: "
+        f"{payload['adversarial_training']['n_frauds_crafted']:,} training frauds.\n\n"
+    )
+    return header + "\n".join(rows) + "\n"
+
+
 README_START = "<!-- RESULTS:START -->"
 README_END = "<!-- RESULTS:END -->"
 
