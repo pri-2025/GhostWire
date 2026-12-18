@@ -517,7 +517,22 @@ swapped or stale model is visible.
   training of LightGBM (`results/tables/defence_results.md`). Input sanitisation,
   detector diversity and broader adaptive retraining are not built yet.
 
-## Layout
+
+
+## Limitations
+
+- **PaySim is easy and dominated by balance-consistency features.** The synthetic
+  dataset has simple rules (e.g. `newbalanceOrig == oldbalanceOrg - amount`) that
+  engineered features capture perfectly; real-world transaction data would likely
+  present a harder detection problem.
+- **Synthetic data.** All experiments use the PaySim simulated dataset, which may
+  not generalize to real banking fraud patterns.
+- **Small attack sample sizes.** Adaptive HSJ and other black-box attacks use limited
+  query budgets (25-50) and 1-3 seeds, so ASR estimates have wide confidence intervals.
+- **Single-threat model.** The fraud-utility constraint and attack space are fixed;
+  different threat assumptions would change the results substantially.
+- **No test-time adversarial training.** Defences are evaluated only against the
+  current attack suite; new attack methods would require retraining and reevaluation.## Layout
 
 ```
 ghostwire/data        schema, load, time-aware split, Kaggle download, synthetic fixture

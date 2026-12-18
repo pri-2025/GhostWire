@@ -37,11 +37,17 @@ def _mean_ci(values: list[float]) -> dict[str, Any]:
     else:
         sd = 0.0
         half = float("nan")
+    ci_low = mean - half if n > 1 else float("nan")
+    ci_high = mean + half if n > 1 else float("nan")
+    # For proportion/ASR metrics bounded in [0,1], clip CI to valid range
+    if 0 <= mean <= 1:
+        ci_low = max(0.0, min(1.0, ci_low))
+        ci_high = max(0.0, min(1.0, ci_high))
     return {
         "mean": mean,
         "std": sd,
-        "ci95_low": mean - half if n > 1 else float("nan"),
-        "ci95_high": mean + half if n > 1 else float("nan"),
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
         "n_seeds": n,
         "values": clean,
     }
