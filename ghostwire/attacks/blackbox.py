@@ -47,6 +47,7 @@ def build_oracle(
     log: QueryLog,
     *,
     row: int = 0,
+    query_hook: Callable[[int, np.ndarray], np.ndarray] | None = None,
 ) -> Any:
     """ART ``BlackBoxClassifier`` whose ``predict_fn`` decodes, repairs and scores.
 
@@ -62,6 +63,10 @@ def build_oracle(
         records = space.decode_for_row(x, row)
         features = extractor(records)
         scores = np.asarray(scorer(features), dtype=np.float64)
+        if query_hook is not None:
+            blocked = np.asarray(query_hook(row, features), dtype=bool)
+            # Blocked or degraded responses return the constant "flagged" decision.
+            scores = np.where(blocked, np.inf, scores)
         log.add(int(x.shape[0]), 1)
         positive = (scores >= threshold).astype(np.int64)
         return np.eye(N_CLASSES, dtype=np.float32)[positive]
@@ -84,13 +89,16 @@ def hopskipjump(
     query_budget: int,
     norm: int = 2,
     workers: int = 1,
+    query_hook: Callable[[int, np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Attack every row of ``u_origin`` with a decision-based attack.
 
     Each sample is attacked with its own oracle row, so repair, bounds and history
     always belong to that sample. ``workers`` threads run samples concurrently.
     Returns the crafted coordinates and a diagnostics block with the measured query
-    usage (total, mean per sample and the configured budget).
+    usage (total, mean per sample and the configured budget). An optional
+    ``query_hook(row, features) -> blocked_mask`` lets a query monitor inspect
+    every oracle call and turn flagged queries into a constant positive decision.
     """
     from art.attacks.evasion import HopSkipJump
 
@@ -99,7 +107,9 @@ def hopskipjump(
     x = np.asarray(u_origin, dtype=np.float32)
 
     def run_row(row: int) -> np.ndarray:
-        classifier = build_oracle(space, extractor, scorer, threshold, log, row=row)
+        classifier = build_oracle(
+            space, extractor, scorer, threshold, log, row=row, query_hook=query_hook
+        )
         attack = HopSkipJump(
             classifier=classifier,
             batch_size=64,

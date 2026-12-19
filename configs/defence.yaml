@@ -17,3 +17,23 @@ adaptive_attack:
   query_budget: 25
   max_test_frauds: 1000    # 0 = all test frauds
   workers: 6
+
+# Query-probing detector (ghostwire/defences/query_monitor.py). Each source
+# identity keeps a sliding window of recent queries in standardised feature
+# space; a burst of near-duplicate queries flags the identity.
+query_monitor:
+  window: 20
+  duplicate_distance: 0.5        # L2 distance in standardised feature space
+  min_near_duplicates: 5         # flag when a query has >= N close earlier queries
+  action: block                  # block | degrade
+  evaluation_samples: 500
+  query_budget: 25
+  workers: 6
+
+# Iterative adversarial training (section D).
+iterative_adversarial_training:
+  rounds: 3
+  adversarial_share: 0.08        # share of training fraud rows that are adversarial
+  query_budget: 25
+  workers: 6
+  adaptive_attack_samples: 1000

@@ -1,0 +1,233 @@
+#!/usr/bin/env python
+"""Feature-hardening experiment: rank attacker-controlled features, then train
+a model without them or with capped versions of them.
+
+Ranking: for each mutable feature, replace it on test frauds with the legitimate
+median and measure the mean absolute change in the LightGBM score. Hardened
+variants are retrained with the same LightGBM config, thresholds are selected on
+validation by minimum expected cost, and each variant is attacked adaptively with
+HopSkipJump on a test-fraud sample.
+"""
+
+from __future__ import annotations
+
+import argparse
+import platform
+from datetime import UTC, datetime
+from typing import Any
+
+import numpy as np
+from run_defence import _clean_metrics, _cost_model
+
+from ghostwire.attacks.blackbox import hopskipjump
+from ghostwire.attacks.constraints import batch_violations
+from ghostwire.attacks.runner import build_context, score_coordinates
+from ghostwire.config import load_config
+from ghostwire.data.prepare import PreparedData
+from ghostwire.defences.feature_hardening import HardenedLGBMDetector, legit_cap_bounds
+from ghostwire.eval import metrics
+from ghostwire.eval.plots import save_json
+from ghostwire.experiment import load_prepared, output_paths
+from ghostwire.features.registry import FEATURE_ORDER
+from ghostwire.models.base import Detector, ThresholdBundle
+from ghostwire.models.registry import git_commit
+from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.seeding import set_global_seed
+
+MUTABLE = (
+    "log_amount",
+    "type_CASH_OUT",
+    "type_TRANSFER",
+    "error_orig",
+    "error_dest",
+    "amount_to_orig_balance",
+    "log_orig_balance",
+    "log_dest_balance",
+    "hour_sin",
+    "hour_cos",
+    "log_gap",
+    "prior_count_24h",
+    "log_prior_amount_24h",
+)
+
+
+def _rank_features(
+    detector: Detector,
+    prepared: PreparedData,
+    X_train_legit: np.ndarray,
+) -> list[dict[str, Any]]:
+    X_test = prepared.X("test")
+    y_test = prepared.y("test")
+    fraud_index = np.flatnonzero(y_test == 1)
+    sample = fraud_index[:: max(len(fraud_index) // 5000, 1)]
+    X_sample = X_test[sample]
+    base = detector.score(X_sample)
+    ranking: list[dict[str, Any]] = []
+    for name in MUTABLE:
+        j = FEATURE_ORDER.index(name)
+        median = float(np.median(X_train_legit[:, j]))
+        moved = X_sample.copy()
+        moved[:, j] = median
+        delta = np.abs(detector.score(moved) - base)
+        ranking.append(
+            {
+                "feature": name,
+                "legit_median": median,
+                "mean_abs_score_change": float(delta.mean()),
+                "median_abs_score_change": float(np.median(delta)),
+            }
+        )
+    ranking.sort(key=lambda row: row["mean_abs_score_change"], reverse=True)
+    return ranking
+
+
+def _adaptive_asr(
+    prepared: PreparedData,
+    model: Detector,
+    threshold: float,
+    threat_cfg: dict[str, Any],
+    *,
+    seed: int,
+    samples: int | None,
+    budget: int,
+    workers: int,
+) -> dict[str, Any]:
+    context = build_context(
+        prepared,
+        {"lgbm": model},
+        ThresholdBundle({"lgbm": threshold}),
+        threat_cfg,
+        seed=seed,
+        max_samples=samples,
+    )
+    crafted, diagnostics = hopskipjump(
+        context.space,
+        context.u_origin,
+        extractor=context.extractor,
+        scorer=model.score,
+        threshold=threshold,
+        query_budget=budget,
+        workers=workers,
+    )
+    scores = score_coordinates(context, crafted)["lgbm"]
+    detected = context.detected_before["lgbm"]
+    denom = int(detected.sum())
+    return {
+        "query_budget": budget,
+        "n_fraud": context.n_fraud,
+        "detected_before": denom,
+        "threshold": threshold,
+        "asr_detected": float((scores[detected] < threshold).mean()) if denom else float("nan"),
+        "asr_all": float((scores < threshold).mean()),
+        "queries_per_sample": diagnostics["queries_per_sample"],
+        "constraint_violations": batch_violations(
+            context.originals, context.space.decode(crafted), context.threat_model
+        ),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Rank attacker-controlled features and evaluate hardened variants."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-config", default="configs/data.yaml")
+    parser.add_argument("--models-config", default="configs/models.yaml")
+    parser.add_argument("--eval-config", default="configs/eval.yaml")
+    parser.add_argument("--threat-config", default="configs/threat_model.yaml")
+    parser.add_argument("--samples", type=int, default=500)
+    parser.add_argument("--budget", type=int, default=25)
+    parser.add_argument("--workers", type=int, default=6)
+    args = parser.parse_args(argv)
+
+    data_cfg = load_config(args.data_config)
+    models_cfg = load_config(args.models_config)
+    eval_cfg = load_config(args.eval_config)
+    threat_cfg = load_config(args.threat_config)
+    seed = int(data_cfg.get("seed", 1337))
+    set_global_seed(seed)
+
+    prepared = load_prepared(data_cfg, synthetic=False)
+    results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    detectors = load_all(models_dir)
+    thresholds = load_thresholds(models_dir)
+    clean_lgbm = detectors["lgbm"]
+    clean_threshold = float(thresholds["lgbm"])
+    cost_model = _cost_model(eval_cfg)
+    fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
+
+    X_train, y_train = prepared.X("train"), prepared.y("train")
+    legit_train = X_train[y_train == 0]
+    stride = max(len(legit_train) // 500_000, 1)
+    legit_sample = legit_train[::stride]
+
+    print("ranking attacker-controlled features by score movement ...", flush=True)
+    ranking = _rank_features(clean_lgbm, prepared, legit_sample)
+    for row in ranking[:8]:
+        print(f"  {row['feature']}: {row['mean_abs_score_change']:.4f}", flush=True)
+    top_names = tuple(row["feature"] for row in ranking)
+
+    variants: dict[str, Any] = {}
+    specs: list[tuple[str, tuple[str, ...], dict[str, tuple[float, float]]]] = [
+        ("drop_top1", top_names[:1], {}),
+        ("drop_top3", top_names[:3], {}),
+        ("cap_top3", (), legit_cap_bounds(X_train, y_train, top_names[:3])),
+    ]
+    samples = args.samples or None
+    for label, drop, caps in specs:
+        print(f"training hardened variant {label} ...", flush=True)
+        model = HardenedLGBMDetector(
+            models_cfg["lgbm"], drop_features=drop, cap_bounds=caps, seed=seed
+        ).fit(X_train, y_train)
+        selection = metrics.select_threshold_min_cost(
+            prepared.y("val"), model.score(prepared.X("val")), prepared.amounts("val"),
+            cost_model,
+        )
+        threshold = float(selection["threshold"])
+        clean = _clean_metrics(model, prepared, threshold, cost_model, fpr_points)
+        print(f"attacking {label} adaptively ...", flush=True)
+        attack = _adaptive_asr(
+            prepared, model, threshold, threat_cfg, seed=seed, samples=samples,
+            budget=args.budget, workers=args.workers,
+        )
+        variants[label] = {
+            "drop_features": list(drop),
+            "cap_bounds": {k: list(v) for k, v in caps.items()},
+            "threshold": threshold,
+            "threshold_selection": selection,
+            "val": clean["val"],
+            "test": clean["test"],
+            "attack": attack,
+        }
+        print(f"  test recall={clean['test']['recall']:.4f} "
+              f"cost/1k={clean['test']['cost_per_1k']:.2f} "
+              f"ASR={attack['asr_detected']:.4f}", flush=True)
+
+    clean_metrics = _clean_metrics(clean_lgbm, prepared, clean_threshold, cost_model, fpr_points)
+    print("attacking clean LightGBM adaptively ...", flush=True)
+    clean_attack = _adaptive_asr(
+        prepared, clean_lgbm, clean_threshold, threat_cfg, seed=seed, samples=samples,
+        budget=args.budget, workers=args.workers,
+    )
+
+    payload: dict[str, Any] = {
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "git_commit": git_commit(),
+        "host": {"python": platform.python_version(), "platform": platform.platform()},
+        "dataset": data_cfg["dataset"]["name"],
+        "seed": seed,
+        "attack": {"samples": args.samples, "query_budget": args.budget, "workers": args.workers},
+        "feature_ranking": ranking,
+        "clean": {
+            "threshold": clean_threshold,
+            "val": clean_metrics["val"],
+            "test": clean_metrics["test"],
+            "attack": clean_attack,
+        },
+        "hardened": variants,
+    }
+    save_json(payload, results_dir / "feature_hardening_results.json")
+    print(f"wrote {results_dir / 'feature_hardening_results.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
