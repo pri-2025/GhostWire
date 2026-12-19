@@ -41,6 +41,12 @@ kaggle.json
 *.log
 .pipeline.log
 
+# Gateway local state and UI build artifacts
+*.db
+*.sqlite3
+ui/node_modules/
+ui/dist/
+
 # OS / editor
 .DS_Store
 Thumbs.db

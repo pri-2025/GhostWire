@@ -32,6 +32,9 @@ dependencies = [
   "uvicorn>=0.29",
   "PyYAML>=6.0",
   "matplotlib>=3.8",
+  "sqlalchemy>=2.0",
+  "cryptography>=42.0",
+  "psycopg[binary]>=3.1",
 ]
 
 [project.optional-dependencies]
@@ -62,6 +65,8 @@ extend-ignore-names = ["X", "Xs", "X_*", "F"]
 "tests/*" = ["B011"]
 # Wire-format field names follow the PaySim/JSON schema on purpose.
 "ghostwire/api/schema.py" = ["N815"]
+# FastAPI dependency defaults use Depends(...)/Header(...) calls by design.
+"ghostwire/api/main.py" = ["B008"]
 # Domain exceptions; renaming them to *Error would lose the domain meaning.
 "ghostwire/api/service.py" = ["N818"]
 "ghostwire/attacks/constraints.py" = ["N818"]
