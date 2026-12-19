@@ -152,6 +152,8 @@ def render_defence_table(payload: dict[str, Any]) -> str:
 
 README_START = "<!-- RESULTS:START -->"
 README_END = "<!-- RESULTS:END -->"
+DEFENCES_START = "<!-- DEFENCES:START -->"
+DEFENCES_END = "<!-- DEFENCES:END -->"
 
 
 def render_readme_section(baseline: dict[str, Any], attacks: dict[str, Any] | None) -> str:
@@ -180,5 +182,14 @@ def inject_readme_section(readme_text: str, section: str) -> str:
     head, _, rest = readme_text.partition(README_START)
     _, _, tail = rest.partition(README_END)
     return f"{head}{README_START}\n{section}\n{README_END}{tail}"
+
+
+def inject_readme_defences(readme_text: str, section: str) -> str:
+    """Replace the block between the generated defences markers."""
+    if DEFENCES_START not in readme_text or DEFENCES_END not in readme_text:
+        raise ValueError("README is missing the DEFENCES markers")
+    head, _, rest = readme_text.partition(DEFENCES_START)
+    _, _, tail = rest.partition(DEFENCES_END)
+    return f"{head}{DEFENCES_START}\n{section}\n{DEFENCES_END}{tail}"
 
 

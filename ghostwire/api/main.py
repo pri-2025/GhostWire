@@ -133,7 +133,7 @@ def _model_cards(results_dir: Path) -> dict[str, Any]:
             "config": defence.get("config"),
         }
     optional = {
-        "seed_sensitivity": "seed_sensitivity_results_fixed.json",
+        "seed_sensitivity": "seed_sensitivity_results.json",
         "fusion": "fusion_results.json",
         "query_monitor": "query_monitor_results.json",
         "iterative_training": "iterative_training_results.json",

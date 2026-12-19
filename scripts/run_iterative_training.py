@@ -26,11 +26,17 @@ from ghostwire.defences.adversarial_training import (
     fit_adversarially_trained_lgbm,
 )
 from ghostwire.eval import metrics
-from ghostwire.eval.plots import save_json
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 
@@ -88,25 +94,52 @@ def _select_threshold(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run 3-round iterative adversarial training and the 1k-row comparison."""
+    """Run iterative adversarial training and the single-round slice comparison."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/defence.yaml")
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--models-config", default="configs/models.yaml")
     parser.add_argument("--eval-config", default="configs/eval.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
-    defence_cfg = load_config(args.config)
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     models_cfg = load_config(args.models_config)
     eval_cfg = load_config(args.eval_config)
     threat_cfg = load_config(args.threat_config)
-    seed = int(defence_cfg.get("seed", data_cfg.get("seed", 1337)))
-    set_global_seed(seed)
+    seed = int(run_cfg.get("seed", data_cfg.get("seed", 1337)))
 
-    prepared = load_prepared(data_cfg, synthetic=False)
+    iter_cfg = run_cfg["iterative_training"]
+    rounds = int(iter_cfg["rounds"])
+    per_round = int(iter_cfg["evasions_per_round"])
+    slice_n = int(iter_cfg["one_round_slice_evasions"])
+    budget = int(run_cfg["hsj_budget"])
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    max_test = samples or None
+    title = "iterative_training"
+    signature = make_signature(
+        title,
+        rounds=rounds,
+        evasions_per_round=per_round,
+        one_round_slice_evasions=slice_n,
+        samples=samples,
+        budget=budget,
+        seed=seed,
+    )
+
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "iterative_training_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
+    set_global_seed(seed)
+    prepared = load_prepared(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     thresholds = load_thresholds(models_dir)
     clean_lgbm = detectors["lgbm"]
@@ -114,15 +147,31 @@ def main(argv: list[str] | None = None) -> int:
     cost_model = _cost_model(eval_cfg)
     fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
 
-    iter_cfg = defence_cfg["iterative_adversarial_training"]
-    rounds = int(iter_cfg["rounds"])
-    share = float(iter_cfg["adversarial_share"])
-    budget = int(iter_cfg["query_budget"])
-    workers = int(iter_cfg["workers"])
     clean_frauds = int(prepared.y("train").sum())
-    per_round = max(1, round(share * clean_frauds / (1.0 - share)))
-    print(f"clean train frauds={clean_frauds}, per-round evasions={per_round} "
-          f"(share={share:.2f})", flush=True)
+    print(f"clean train frauds={clean_frauds}, rounds={rounds}, "
+          f"per-round evasions={per_round}, slice evasions={slice_n}", flush=True)
+
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seed": seed,
+            "cost_model": cost_model.to_dict(),
+            "config": {
+                "rounds": rounds,
+                "per_round_evasions": per_round,
+                "one_round_slice_evasions": slice_n,
+                "query_budget": budget,
+                "adaptive_attack_samples": max_test,
+            },
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    payload.setdefault("rounds", [])
 
     # ---------------------------------------------------------------- iterative
     evasions: list[np.ndarray] = []
@@ -161,14 +210,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         current = model
         current_threshold = thr
+        # Incremental checkpoint after every round.
+        payload["rounds"] = rounds_log
+        write_result(out_path, payload)
 
     iterative_metrics = _clean_metrics(
         current, prepared, current_threshold, cost_model, fpr_points
     )
     total_evasions = int(sum(len(e) for e in evasions))
     iterative_share = total_evasions / (clean_frauds + total_evasions)
-    attack_cfg = defence_cfg["adaptive_attack"]
-    max_test = int(attack_cfg.get("max_test_frauds", 0)) or None
     print("adaptive attack vs clean model ...", flush=True)
     clean_attack = _adaptive_attack(
         prepared,
@@ -192,15 +242,15 @@ def main(argv: list[str] | None = None) -> int:
         seed=seed,
     )
 
-    # ---------------------------------------------------- earlier 1,000-row slice
-    print("re-running the earlier single-round 1,000-evasion slice ...", flush=True)
+    # ---------------------------------------------------- single-round slice
+    print("re-running the single-round slice ...", flush=True)
     slice_features, slice_diag = craft_training_evasions(
         prepared,
         {"lgbm": clean_lgbm},
         ThresholdBundle({"lgbm": clean_threshold}),
         threat_cfg,
         query_budget=budget,
-        max_frauds=1000,
+        max_frauds=slice_n,
         workers=workers,
         seed=seed,
     )
@@ -211,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     slice_metrics = _clean_metrics(
         slice_model, prepared, slice_threshold, cost_model, fpr_points
     )
-    print("adaptive attack vs 1,000-row slice ...", flush=True)
+    print(f"adaptive attack vs {slice_n}-row slice ...", flush=True)
     slice_attack = _adaptive_attack(
         prepared,
         slice_model,
@@ -252,78 +302,69 @@ def main(argv: list[str] | None = None) -> int:
             "attack": attack,
         }
 
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seed": seed,
-        "cost_model": cost_model.to_dict(),
-        "config": {
-            "rounds": rounds,
-            "adversarial_share": share,
-            "per_round_evasions": per_round,
-            "query_budget": budget,
-            "adaptive_attack_samples": max_test,
-        },
-        "rounds": rounds_log,
-        "iterative": variant(
-            "lgbm_iterative_adversarial_training",
-            current,
-            current_threshold,
-            "val_min_cost",
-            iterative_metrics,
-            iterative_attack,
-            {
-                "cumulative_evasions": total_evasions,
-                "augmented_fraud_share": iterative_share,
-            },
-        ),
-        "one_round_1000": variant(
-            "lgbm_adversarial_training_1000",
-            slice_model,
-            slice_threshold,
-            "val_min_cost",
-            slice_metrics,
-            slice_attack,
-            {
-                "cumulative_evasions": 1000,
-                "craft_diagnostics": slice_diag,
-                "threshold_selection": slice_selection,
-                **slice_fit,
-            },
-        ),
-        "clean": variant(
-            "lgbm_clean",
-            clean_lgbm,
-            clean_threshold,
-            "phase1_frozen_val_min_cost",
-            clean_metrics,
-            clean_attack,
-            {},
-        ),
-        "historical_1000_row_slice": (
-            {
-                "source": "results/defence_results.json",
-                "before_test_cost_per_1k": historical["before"]["test"]["cost_per_1k"],
-                "after_test_cost_per_1k": historical["after"]["test"]["cost_per_1k"],
-                "before_test_confusion": historical["before"]["test"]["confusion"],
-                "after_test_confusion": historical["after"]["test"]["confusion"],
-                "before_asr_detected": historical["before"]["attack"]["asr_detected"],
-                "after_asr_detected": historical["after"]["attack"]["asr_detected"],
-                "before_threshold": historical["before"]["threshold"],
-                "after_threshold": historical["after"]["threshold"],
-                "cost_increase": (
-                    historical["after"]["test"]["cost_per_1k"]
-                    - historical["before"]["test"]["cost_per_1k"]
-                ),
-            }
-            if historical
-            else {}
-        ),
-    }
-    save_json(payload, results_dir / "iterative_training_results.json")
-    print(f"wrote {results_dir / 'iterative_training_results.json'}")
+    payload.update(
+        {
+            "rounds": rounds_log,
+            "iterative": variant(
+                "lgbm_iterative_adversarial_training",
+                current,
+                current_threshold,
+                "val_min_cost",
+                iterative_metrics,
+                iterative_attack,
+                {
+                    "cumulative_evasions": total_evasions,
+                    "augmented_fraud_share": iterative_share,
+                },
+            ),
+            "one_round_1000": variant(
+                "lgbm_adversarial_training_slice",
+                slice_model,
+                slice_threshold,
+                "val_min_cost",
+                slice_metrics,
+                slice_attack,
+                {
+                    "cumulative_evasions": slice_n,
+                    "label": f"{slice_n:,}-row slice",
+                    "craft_diagnostics": slice_diag,
+                    "threshold_selection": slice_selection,
+                    **slice_fit,
+                },
+            ),
+            "clean": variant(
+                "lgbm_clean",
+                clean_lgbm,
+                clean_threshold,
+                "phase1_frozen_val_min_cost",
+                clean_metrics,
+                clean_attack,
+                {},
+            ),
+            "historical_1000_row_slice": (
+                {
+                    "source": "results/defence_results.json",
+                    "before_test_cost_per_1k": historical["before"]["test"]["cost_per_1k"],
+                    "after_test_cost_per_1k": historical["after"]["test"]["cost_per_1k"],
+                    "before_test_confusion": historical["before"]["test"]["confusion"],
+                    "after_test_confusion": historical["after"]["test"]["confusion"],
+                    "before_asr_detected": historical["before"]["attack"]["asr_detected"],
+                    "after_asr_detected": historical["after"]["attack"]["asr_detected"],
+                    "before_threshold": historical["before"]["threshold"],
+                    "after_threshold": historical["after"]["threshold"],
+                    "cost_increase": (
+                        historical["after"]["test"]["cost_per_1k"]
+                        - historical["before"]["test"]["cost_per_1k"]
+                    ),
+                }
+                if historical
+                else {}
+            ),
+            "complete": True,
+        }
+    )
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 

@@ -19,10 +19,16 @@ from run_utility_attack import TARGET_ORDER, run_blackbox, run_whitebox
 from scipy import stats
 
 from ghostwire.config import load_config
-from ghostwire.eval.plots import save_json
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 
@@ -34,15 +40,16 @@ def _mean_ci(values: list[float]) -> dict[str, Any]:
     if n > 1:
         sd = math.sqrt(sum((v - mean) ** 2 for v in clean) / (n - 1))
         half = float(stats.t.ppf(0.975, n - 1)) * sd / math.sqrt(n)
+        ci_low = mean - half
+        ci_high = mean + half
+        # A 95% interval for a proportion cannot leave [0, 1].
+        if 0.0 <= mean <= 1.0:
+            ci_low = max(0.0, ci_low)
+            ci_high = min(1.0, ci_high)
     else:
         sd = 0.0
-        half = float("nan")
-    ci_low = mean - half if n > 1 else float("nan")
-    ci_high = mean + half if n > 1 else float("nan")
-    # For proportion/ASR metrics bounded in [0,1], clip CI to valid range
-    if 0 <= mean <= 1:
-        ci_low = max(0.0, min(1.0, ci_low))
-        ci_high = max(0.0, min(1.0, ci_high))
+        ci_low = float("nan")
+        ci_high = float("nan")
     return {
         "mean": mean,
         "std": sd,
@@ -53,28 +60,90 @@ def _mean_ci(values: list[float]) -> dict[str, Any]:
     }
 
 
+def _aggregate(per_seed: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the per-point mean and CI from the per-seed records."""
+    collected: dict[str, dict[str, list[float]]] = {}
+    for record in per_seed.values():
+        for target, points in record["targets"].items():
+            for point in points:
+                key = f"{target}|{point['attack']}|{point['budget']}"
+                collected.setdefault(key, {}).setdefault("asr_detected", []).append(
+                    float(point["asr_detected"])
+                )
+                collected[key].setdefault("asr_all", []).append(float(point["asr_all"]))
+    return {
+        key: {
+            "target": key.split("|")[0],
+            "attack": key.split("|")[1],
+            "budget": key.split("|", 2)[2],
+            "asr_detected": _mean_ci(values["asr_detected"]),
+            "asr_all": _mean_ci(values["asr_all"]),
+        }
+        for key, values in collected.items()
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the suite for each seed and write seed_sensitivity_results.json."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[1337, 2027, 42])
-    parser.add_argument("--samples", type=int, default=500)
-    parser.add_argument("--budgets", type=int, nargs="+", default=[25, 50])
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--seeds", type=int, nargs="+", default=None)
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--budgets", type=int, nargs="+", default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     threat_cfg = load_config(args.threat_config)
-    prepared = load_prepared(data_cfg, synthetic=False)
+    seeds = [
+        int(seed)
+        for seed in (
+            args.seeds if args.seeds is not None else run_cfg["seeds"]["seed_sensitivity"]
+        )
+    ]
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    budgets = [
+        int(b) for b in (args.budgets if args.budgets is not None else [run_cfg["hsj_budget"]])
+    ]
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    title = "seed_sensitivity"
+    signature = make_signature(title, seeds=seeds, samples=samples, budgets=budgets)
+
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "seed_sensitivity_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
+    prepared = load_prepared(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     thresholds = load_thresholds(models_dir)
-    max_samples = args.samples or None
+    max_samples = samples or None
 
-    per_seed: dict[str, Any] = {}
-    collected: dict[str, dict[str, list[float]]] = {}
-    for seed in args.seeds:
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seeds": seeds,
+            "samples": samples,
+            "query_budgets": budgets,
+            "workers": workers,
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    per_seed: dict[str, Any] = payload.setdefault("per_seed", {})
+    for seed in seeds:
+        if str(seed) in per_seed and not args.force:
+            print(f"[seed={seed}] already recorded; continuing", flush=True)
+            continue
         set_global_seed(int(seed))
         torch.manual_seed(int(seed))
         print(f"[seed={seed}] white-box ...", flush=True)
@@ -89,50 +158,25 @@ def main(argv: list[str] | None = None) -> int:
             threat_cfg,
             seed=int(seed),
             max_samples=max_samples,
-            budgets=args.budgets,
-            workers=int(args.workers),
+            budgets=budgets,
+            workers=workers,
         )
         seed_points: dict[str, list[dict[str, Any]]] = {}
         for target in TARGET_ORDER:
-            points = whitebox["points"][target] + blackbox["points"][target]
-            seed_points[target] = points
-            for point in points:
-                key = f"{target}|{point['attack']}|{point['budget']}"
-                collected.setdefault(key, {}).setdefault("asr_detected", []).append(
-                    float(point["asr_detected"])
-                )
-                collected[key].setdefault("asr_all", []).append(float(point["asr_all"]))
+            seed_points[target] = whitebox["points"][target] + blackbox["points"][target]
         per_seed[str(seed)] = {
             "n_fraud": whitebox["n_fraud"],
             "targets": seed_points,
             "blackbox_diagnostics": blackbox["diagnostics"],
         }
+        payload["aggregate"] = _aggregate(per_seed)
+        write_result(out_path, payload)
+        print(f"[seed={seed}] recorded", flush=True)
 
-    aggregate = {
-        key: {
-            "target": key.split("|")[0],
-            "attack": key.split("|")[1],
-            "budget": key.split("|", 2)[2],
-            "asr_detected": _mean_ci(values["asr_detected"]),
-            "asr_all": _mean_ci(values["asr_all"]),
-        }
-        for key, values in collected.items()
-    }
-
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seeds": [int(s) for s in args.seeds],
-        "samples": args.samples,
-        "query_budgets": list(args.budgets),
-        "workers": int(args.workers),
-        "per_seed": per_seed,
-        "aggregate": aggregate,
-    }
-    save_json(payload, results_dir / "seed_sensitivity_results.json")
-    print(f"wrote {results_dir / 'seed_sensitivity_results.json'}")
+    payload["aggregate"] = _aggregate(per_seed)
+    payload["complete"] = True
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 

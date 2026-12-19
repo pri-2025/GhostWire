@@ -26,12 +26,18 @@ from ghostwire.config import load_config
 from ghostwire.data.prepare import PreparedData
 from ghostwire.defences.feature_hardening import HardenedLGBMDetector, legit_cap_bounds
 from ghostwire.eval import metrics
-from ghostwire.eval.plots import save_json
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.features.registry import FEATURE_ORDER
 from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 MUTABLE = (
@@ -133,20 +139,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models-config", default="configs/models.yaml")
     parser.add_argument("--eval-config", default="configs/eval.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
-    parser.add_argument("--samples", type=int, default=500)
-    parser.add_argument("--budget", type=int, default=25)
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--budget", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     models_cfg = load_config(args.models_config)
     eval_cfg = load_config(args.eval_config)
     threat_cfg = load_config(args.threat_config)
-    seed = int(data_cfg.get("seed", 1337))
-    set_global_seed(seed)
+    seed = int(run_cfg.get("seed", data_cfg.get("seed", 1337)))
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    title = "feature_hardening"
+    signature = make_signature(title, samples=samples, budget=budget, seed=seed)
 
-    prepared = load_prepared(data_cfg, synthetic=False)
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "feature_hardening_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
+    set_global_seed(seed)
+    prepared = load_prepared(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     thresholds = load_thresholds(models_dir)
     clean_lgbm = detectors["lgbm"]
@@ -159,20 +178,41 @@ def main(argv: list[str] | None = None) -> int:
     stride = max(len(legit_train) // 500_000, 1)
     legit_sample = legit_train[::stride]
 
-    print("ranking attacker-controlled features by score movement ...", flush=True)
-    ranking = _rank_features(clean_lgbm, prepared, legit_sample)
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seed": seed,
+            "attack": {"samples": samples, "query_budget": budget, "workers": workers},
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    payload.setdefault("hardened", {})
+
+    if "feature_ranking" not in payload or args.force:
+        print("ranking attacker-controlled features by score movement ...", flush=True)
+        payload["feature_ranking"] = _rank_features(clean_lgbm, prepared, legit_sample)
+        write_result(out_path, payload)
+    ranking = payload["feature_ranking"]
     for row in ranking[:8]:
         print(f"  {row['feature']}: {row['mean_abs_score_change']:.4f}", flush=True)
     top_names = tuple(row["feature"] for row in ranking)
 
-    variants: dict[str, Any] = {}
+    variants: dict[str, Any] = payload["hardened"]
     specs: list[tuple[str, tuple[str, ...], dict[str, tuple[float, float]]]] = [
         ("drop_top1", top_names[:1], {}),
         ("drop_top3", top_names[:3], {}),
         ("cap_top3", (), legit_cap_bounds(X_train, y_train, top_names[:3])),
     ]
-    samples = args.samples or None
+    attack_samples = samples or None
     for label, drop, caps in specs:
+        if label in variants and not args.force:
+            print(f"hardened variant {label} already recorded; continuing", flush=True)
+            continue
         print(f"training hardened variant {label} ...", flush=True)
         model = HardenedLGBMDetector(
             models_cfg["lgbm"], drop_features=drop, cap_bounds=caps, seed=seed
@@ -185,8 +225,8 @@ def main(argv: list[str] | None = None) -> int:
         clean = _clean_metrics(model, prepared, threshold, cost_model, fpr_points)
         print(f"attacking {label} adaptively ...", flush=True)
         attack = _adaptive_asr(
-            prepared, model, threshold, threat_cfg, seed=seed, samples=samples,
-            budget=args.budget, workers=args.workers,
+            prepared, model, threshold, threat_cfg, seed=seed, samples=attack_samples,
+            budget=budget, workers=workers,
         )
         variants[label] = {
             "drop_features": list(drop),
@@ -197,35 +237,31 @@ def main(argv: list[str] | None = None) -> int:
             "test": clean["test"],
             "attack": attack,
         }
+        write_result(out_path, payload)
         print(f"  test recall={clean['test']['recall']:.4f} "
               f"cost/1k={clean['test']['cost_per_1k']:.2f} "
               f"ASR={attack['asr_detected']:.4f}", flush=True)
 
-    clean_metrics = _clean_metrics(clean_lgbm, prepared, clean_threshold, cost_model, fpr_points)
-    print("attacking clean LightGBM adaptively ...", flush=True)
-    clean_attack = _adaptive_asr(
-        prepared, clean_lgbm, clean_threshold, threat_cfg, seed=seed, samples=samples,
-        budget=args.budget, workers=args.workers,
-    )
-
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seed": seed,
-        "attack": {"samples": args.samples, "query_budget": args.budget, "workers": args.workers},
-        "feature_ranking": ranking,
-        "clean": {
+    if "clean" not in payload or args.force:
+        clean_metrics = _clean_metrics(
+            clean_lgbm, prepared, clean_threshold, cost_model, fpr_points
+        )
+        print("attacking clean LightGBM adaptively ...", flush=True)
+        clean_attack = _adaptive_asr(
+            prepared, clean_lgbm, clean_threshold, threat_cfg, seed=seed,
+            samples=attack_samples, budget=budget, workers=workers,
+        )
+        payload["clean"] = {
             "threshold": clean_threshold,
             "val": clean_metrics["val"],
             "test": clean_metrics["test"],
             "attack": clean_attack,
-        },
-        "hardened": variants,
-    }
-    save_json(payload, results_dir / "feature_hardening_results.json")
-    print(f"wrote {results_dir / 'feature_hardening_results.json'}")
+        }
+        write_result(out_path, payload)
+
+    payload["complete"] = True
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 

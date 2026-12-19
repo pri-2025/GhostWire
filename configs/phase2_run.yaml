@@ -1,0 +1,41 @@
+# Phase 2 experiment run configuration.
+#
+# Every Phase 2 script reads its sample sizes, query budgets, seeds and
+# subsample limits from this file. `make phase2` uses the values below;
+# `make phase2-smoke` applies the `smoke` overrides on top of them.
+seed: 1337
+workers: 6
+
+calibration:
+  # scripts/calibrate_thresholds.py sets each detector's threshold so the
+  # validation false-positive rate equals target_fpr.
+  target_fpr: 0.01
+
+# Attack evaluation sample size per stage (test-split frauds).
+n_fraud_samples: 200
+# HopSkipJump query budget per sample (also used by the query monitor stage).
+hsj_budget: 25
+# Seed sensitivity uses three seeds; every other stage uses one seed.
+seeds:
+  seed_sensitivity: [1337, 2027, 42]
+  default: 1337
+# Training rows kept for the poisoning experiments (fraud rows are always kept).
+poisoning_subsample_rows: 500000
+
+iterative_training:
+  rounds: 3
+  evasions_per_round: 25
+  one_round_slice_evasions: 1000
+
+# Fast overrides for `make phase2-smoke`: 5 samples, budget 5, 1 seed, 20k rows.
+smoke:
+  n_fraud_samples: 5
+  hsj_budget: 5
+  seeds:
+    seed_sensitivity: [1337]
+    default: 1337
+  poisoning_subsample_rows: 20000
+  iterative_training:
+    rounds: 1
+    evasions_per_round: 2
+    one_round_slice_evasions: 2

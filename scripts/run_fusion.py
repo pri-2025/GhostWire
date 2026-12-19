@@ -22,12 +22,18 @@ from ghostwire.attacks.gradient import build_loss, pgd
 from ghostwire.attacks.runner import build_context
 from ghostwire.config import load_config
 from ghostwire.eval import metrics
-from ghostwire.eval.plots import save_json
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.features.registry import FEATURE_ORDER
 from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 MEMBER_NAMES = ("lgbm", "mlp", "autoencoder", "isolation_forest")
@@ -151,19 +157,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--eval-config", default="configs/eval.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
-    parser.add_argument("--samples", type=int, default=500)
-    parser.add_argument("--budget", type=int, default=25)
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--budget", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     eval_cfg = load_config(args.eval_config)
     threat_cfg = load_config(args.threat_config)
-    seed = int(data_cfg.get("seed", 1337))
-    set_global_seed(seed)
+    seed = int(run_cfg.get("seed", data_cfg.get("seed", 1337)))
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    title = "fusion"
+    signature = make_signature(title, samples=samples, budget=budget, seed=seed)
 
-    prepared = load_prepared(data_cfg, synthetic=False)
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "fusion_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
+    set_global_seed(seed)
+    prepared = load_prepared(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     thresholds = load_thresholds(models_dir)
     cost_model = _cost_model(eval_cfg)
@@ -183,119 +202,138 @@ def main(argv: list[str] | None = None) -> int:
         print(f"scoring members on {split} ...", flush=True)
         cached[split] = rules["weighted"].raw_member_scores(prepared.X(split))
 
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seed": seed,
-        "members": list(MEMBER_NAMES),
-        "weights": weights,
-        "member_thresholds": member_thresholds,
-        "calibration": {"centres": centres, "scales": scales},
-        "attack": {
-            "samples": args.samples,
-            "query_budget": args.budget,
-            "workers": args.workers,
-            "whitebox_transfer_epsilon": 0.2,
-        },
-        "clean": {},
-        "under_attack": {r: {} for r in RULES},
-    }
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seed": seed,
+            "members": list(MEMBER_NAMES),
+            "weights": weights,
+            "member_thresholds": member_thresholds,
+            "calibration": {"centres": centres, "scales": scales},
+            "attack": {
+                "samples": samples,
+                "query_budget": budget,
+                "workers": workers,
+                "whitebox_transfer_epsilon": None,
+            },
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    payload.setdefault("clean", {})
+    payload.setdefault("under_attack", {r: {} for r in RULES})
     for rule_name, rule in rules.items():
+        if rule_name in payload["clean"] and not args.force:
+            print(f"clean evaluation: {rule_name} already recorded; continuing", flush=True)
+            continue
         print(f"clean evaluation: {rule_name}", flush=True)
         payload["clean"][rule_name] = _eval_rule(rule, prepared, cost_model, fpr_points, cached)
+        write_result(out_path, payload)
 
-    # Attack sample and shared black-box attack against LightGBM.
-    context = build_context(
-        prepared, detectors, thresholds, threat_cfg, seed=seed, max_samples=args.samples
+    needed = any(
+        key not in payload["under_attack"][rule_name]
+        for rule_name in RULES
+        for key in ("shared_hopskipjump_lgbm", "transfer_pgd_mlp", "adaptive_hopskipjump")
     )
-    print("shared black-box attack (HopSkipJump vs lgbm) ...", flush=True)
-    crafted_lgbm, diag_lgbm = hopskipjump(
-        context.space,
-        context.u_origin,
-        extractor=context.extractor,
-        scorer=detectors["lgbm"].score,
-        threshold=float(thresholds["lgbm"]),
-        query_budget=int(args.budget),
-        workers=int(args.workers),
-    )
-    features_lgbm = context.extractor(context.space.decode(crafted_lgbm))
-    raw_lgbm = rules["weighted"].raw_member_scores(features_lgbm)
-    payload["blackbox_diagnostics"] = {
-        "queries_total": diag_lgbm["queries_total"],
-        "queries_per_sample": diag_lgbm["queries_per_sample"],
-    }
-
-    # White-box transfer: PGD on the MLP at the median epsilon.
-    print("white-box transfer attack (PGD on MLP) ...", flush=True)
-    grid = threat_cfg["budget"]["epsilon_grid"]
-    eps = float(grid[len(grid) // 2])
-    torch.manual_seed(seed)
-    u_tensor = torch.from_numpy(context.u_origin)
-    loss_fn = build_loss(context.space, context.constants_torch, detectors["mlp"])
-    outcome = pgd(
-        loss_fn,
-        u_tensor,
-        eps,
-        steps=int(threat_cfg["budget"]["pgd_steps"]),
-        step_size=min(float(threat_cfg["budget"]["pgd_step_size"]), eps / 2),
-    )
-    features_pgd = context.extractor(context.space.decode(outcome.u))
-    raw_pgd = rules["weighted"].raw_member_scores(features_pgd)
-
-    for rule_name, rule in rules.items():
-        threshold = float(payload["clean"][rule_name]["threshold"])
-        before = rule.score_from_raw(
-            {
-                name: rule.members[name].score(
-                    prepared.features.loc[context.txn_ids, list(FEATURE_ORDER)].to_numpy(
-                        dtype=np.float32
-                    )
-                )
-                for name in MEMBER_NAMES
-            }
-        ) >= threshold
-        payload["under_attack"][rule_name]["shared_hopskipjump_lgbm"] = {
-            **_asr(before, rule.score_from_raw(raw_lgbm), threshold),
+    if needed or args.force:
+        # Attack sample and shared black-box attack against LightGBM.
+        context = build_context(
+            prepared, detectors, thresholds, threat_cfg, seed=seed, max_samples=samples
+        )
+        print("shared black-box attack (HopSkipJump vs lgbm) ...", flush=True)
+        crafted_lgbm, diag_lgbm = hopskipjump(
+            context.space,
+            context.u_origin,
+            extractor=context.extractor,
+            scorer=detectors["lgbm"].score,
+            threshold=float(thresholds["lgbm"]),
+            query_budget=budget,
+            workers=workers,
+        )
+        features_lgbm = context.extractor(context.space.decode(crafted_lgbm))
+        raw_lgbm = rules["weighted"].raw_member_scores(features_lgbm)
+        payload["blackbox_diagnostics"] = {
+            "queries_total": diag_lgbm["queries_total"],
             "queries_per_sample": diag_lgbm["queries_per_sample"],
         }
-        payload["under_attack"][rule_name]["transfer_pgd_mlp"] = {
-            **_asr(before, rule.score_from_raw(raw_pgd), threshold),
-            "epsilon": eps,
-        }
 
-        # Adaptive HopSkipJump: the oracle is this fusion rule itself.
-        print(f"adaptive HopSkipJump vs {rule_name} ...", flush=True)
-        fused_context = build_context(
-            prepared,
-            {"ensemble": rule},
-            ThresholdBundle({"ensemble": threshold}),
-            threat_cfg,
-            seed=seed,
-            max_samples=args.samples,
+        # White-box transfer: PGD on the MLP at the median epsilon.
+        print("white-box transfer attack (PGD on MLP) ...", flush=True)
+        grid = threat_cfg["budget"]["epsilon_grid"]
+        eps = float(grid[len(grid) // 2])
+        payload["attack"]["whitebox_transfer_epsilon"] = eps
+        torch.manual_seed(seed)
+        u_tensor = torch.from_numpy(context.u_origin)
+        loss_fn = build_loss(context.space, context.constants_torch, detectors["mlp"])
+        outcome = pgd(
+            loss_fn,
+            u_tensor,
+            eps,
+            steps=int(threat_cfg["budget"]["pgd_steps"]),
+            step_size=min(float(threat_cfg["budget"]["pgd_step_size"]), eps / 2),
         )
-        crafted, diagnostics = hopskipjump(
-            fused_context.space,
-            fused_context.u_origin,
-            extractor=fused_context.extractor,
-            scorer=rule.score,
-            threshold=threshold,
-            query_budget=int(args.budget),
-            workers=int(args.workers),
-        )
-        after_scores = rule.score(
-            fused_context.extractor(fused_context.space.decode(crafted))
-        )
-        payload["under_attack"][rule_name]["adaptive_hopskipjump"] = {
-            **_asr(fused_context.detected_before["ensemble"], after_scores, threshold),
-            "queries_per_sample": diagnostics["queries_per_sample"],
-            "queries_total": diagnostics["queries_total"],
-            "threshold": threshold,
-        }
+        features_pgd = context.extractor(context.space.decode(outcome.u))
+        raw_pgd = rules["weighted"].raw_member_scores(features_pgd)
+        test_features = prepared.features.loc[
+            context.txn_ids, list(FEATURE_ORDER)
+        ].to_numpy(dtype=np.float32)
+        raw_before = rules["weighted"].raw_member_scores(test_features)
 
-    save_json(payload, results_dir / "fusion_results.json")
-    print(f"wrote {results_dir / 'fusion_results.json'}")
+        for rule_name, rule in rules.items():
+            threshold = float(payload["clean"][rule_name]["threshold"])
+            before = rule.score_from_raw(raw_before) >= threshold
+            entry = payload["under_attack"][rule_name]
+            if "shared_hopskipjump_lgbm" not in entry or args.force:
+                entry["shared_hopskipjump_lgbm"] = {
+                    **_asr(before, rule.score_from_raw(raw_lgbm), threshold),
+                    "queries_per_sample": diag_lgbm["queries_per_sample"],
+                }
+                write_result(out_path, payload)
+            if "transfer_pgd_mlp" not in entry or args.force:
+                entry["transfer_pgd_mlp"] = {
+                    **_asr(before, rule.score_from_raw(raw_pgd), threshold),
+                    "epsilon": eps,
+                }
+                write_result(out_path, payload)
+            if "adaptive_hopskipjump" in entry and not args.force:
+                continue
+            # Adaptive HopSkipJump: the oracle is this fusion rule itself.
+            print(f"adaptive HopSkipJump vs {rule_name} ...", flush=True)
+            fused_context = build_context(
+                prepared,
+                {"ensemble": rule},
+                ThresholdBundle({"ensemble": threshold}),
+                threat_cfg,
+                seed=seed,
+                max_samples=samples,
+            )
+            crafted, diagnostics = hopskipjump(
+                fused_context.space,
+                fused_context.u_origin,
+                extractor=fused_context.extractor,
+                scorer=rule.score,
+                threshold=threshold,
+                query_budget=budget,
+                workers=workers,
+            )
+            after_scores = rule.score(
+                fused_context.extractor(fused_context.space.decode(crafted))
+            )
+            entry["adaptive_hopskipjump"] = {
+                **_asr(fused_context.detected_before["ensemble"], after_scores, threshold),
+                "queries_per_sample": diagnostics["queries_per_sample"],
+                "queries_total": diagnostics["queries_total"],
+                "threshold": threshold,
+            }
+            write_result(out_path, payload)
+
+    payload["complete"] = True
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 

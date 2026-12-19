@@ -29,11 +29,17 @@ from ghostwire.attacks.runner import (
     score_coordinates,
 )
 from ghostwire.config import load_config
-from ghostwire.eval.plots import save_json
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.models.base import ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 TARGET_ORDER = ("lgbm", "mlp", "autoencoder", "isolation_forest", "ensemble")
@@ -284,45 +290,70 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-config", default="configs/data.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
-    parser.add_argument("--samples", type=int, default=1000)
-    parser.add_argument("--budgets", type=int, nargs="+", default=[25, 50])
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--budgets", type=int, nargs="+", default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     base_cfg = load_config(args.threat_config)
-    seed = int(data_cfg.get("seed", 1337))
+    seed = int(run_cfg.get("seed", data_cfg.get("seed", 1337)))
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    budgets = list(
+        args.budgets if args.budgets is not None else [int(run_cfg["hsj_budget"])]
+    )
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    title = "utility_attack"
+    signature = make_signature(title, samples=samples, budgets=budgets, seed=seed)
+
+    results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "utility_attack_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
     set_global_seed(seed)
     prepared = load_prepared(data_cfg, synthetic=False)
-    results_dir, models_dir = output_paths(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     thresholds = load_thresholds(models_dir)
 
-    max_samples = args.samples or None
+    max_samples = samples or None
     constrained_cfg = copy.deepcopy(base_cfg)
     constrained_cfg.setdefault("fraud_utility", {})["enabled"] = True
     unconstrained_cfg = copy.deepcopy(base_cfg)
     unconstrained_cfg.setdefault("fraud_utility", {})["enabled"] = False
 
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seed": seed,
-        "samples": args.samples,
-        "query_budgets": list(args.budgets),
-        "workers": args.workers,
-        "fraud_utility": constrained_cfg["fraud_utility"],
-        "variants": {},
-    }
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seed": seed,
+            "samples": samples,
+            "query_budgets": budgets,
+            "workers": workers,
+            "fraud_utility": constrained_cfg["fraud_utility"],
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    payload.setdefault("variants", {})
+    payload.setdefault("blackbox_diagnostics", {})
 
     for label, cfg in (("unconstrained", unconstrained_cfg), ("constrained", constrained_cfg)):
+        if label in payload["variants"] and not args.force:
+            print(f"[{title}] {label} already recorded; continuing", flush=True)
+            continue
         print(f"[{label}] white-box attacks ...", flush=True)
         whitebox = run_whitebox(
             prepared, detectors, thresholds, cfg, seed=seed, max_samples=max_samples
         )
-        print(f"[{label}] black-box attacks (budgets={args.budgets}) ...", flush=True)
+        print(f"[{label}] black-box attacks (budgets={budgets}) ...", flush=True)
         blackbox = run_blackbox(
             prepared,
             detectors,
@@ -330,17 +361,19 @@ def main(argv: list[str] | None = None) -> int:
             cfg,
             seed=seed,
             max_samples=max_samples,
-            budgets=args.budgets,
-            workers=args.workers,
+            budgets=budgets,
+            workers=workers,
         )
         variant: dict[str, Any] = {"n_fraud": whitebox["n_fraud"], "targets": {}}
         for target in TARGET_ORDER:
             variant["targets"][target] = whitebox["points"][target] + blackbox["points"][target]
         payload["variants"][label] = variant
-        payload.setdefault("blackbox_diagnostics", {})[label] = blackbox["diagnostics"]
+        payload["blackbox_diagnostics"][label] = blackbox["diagnostics"]
+        write_result(out_path, payload)
 
-    save_json(payload, results_dir / "utility_attack_results.json")
-    print(f"wrote {results_dir / 'utility_attack_results.json'}")
+    payload["complete"] = True
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 

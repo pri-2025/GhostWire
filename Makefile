@@ -11,9 +11,13 @@ endif
 
 PY      ?= $(VENV_PY)
 CONFIG  ?= configs
+WORKERS ?= 6
+PHASE2_CONFIG ?= configs/phase2_run.yaml
+FORCE   ?=
 
-.PHONY: all venv data features train eval attack render test lint fmt serve clean \
-        ci-synthetic help up down demo gateway-serve ui-dev ui-build
+.PHONY: all venv data features train eval attack render phase2 phase2-smoke \
+        test lint fmt serve clean ci-synthetic help up down demo gateway-serve \
+        ui-dev ui-build
 
 help:
 	@echo "make venv        - create .venv and install the package with dev deps"
@@ -23,6 +27,8 @@ help:
 	@echo "make eval        - frozen-threshold metrics on the test split"
 	@echo "make attack      - adversarial attack suite (FGSM/PGD/HSJ/transfer/adaptive)"
 	@echo "make render      - regenerate README + docs tables from results/*.json"
+	@echo "make phase2      - run all Phase 2 stages (configs/phase2_run.yaml), resumable"
+	@echo "make phase2-smoke - run all Phase 2 stages with the smoke overrides"
 	@echo "make test        - pytest"
 	@echo "make lint        - ruff check"
 	@echo "make serve       - run the scoring API on 127.0.0.1:8000"
@@ -57,6 +63,15 @@ attack: eval
 
 render: venv
 	$(PY) scripts/render_results.py
+
+# Phase 2: calibrate thresholds, then every defensive experiment, then render.
+# Each stage logs to results/logs/<stage>.log and is skipped when its result
+# already exists for the same config. Use FORCE=1 to rerun completed stages.
+phase2: venv
+	$(PY) scripts/run_phase2.py --config $(PHASE2_CONFIG) --workers $(WORKERS) $(if $(FORCE),--force,)
+
+phase2-smoke: venv
+	$(PY) scripts/run_phase2.py --config $(PHASE2_CONFIG) --smoke --workers $(WORKERS) $(if $(FORCE),--force,)
 
 test: venv
 	$(PY) -m pytest

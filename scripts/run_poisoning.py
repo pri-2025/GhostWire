@@ -28,12 +28,18 @@ from run_feature_hardening import _adaptive_asr
 from ghostwire.attacks.extract import FeatureExtractor
 from ghostwire.config import load_config
 from ghostwire.eval import metrics
-from ghostwire.eval.plots import save_json
-from ghostwire.experiment import load_prepared, output_paths
+from ghostwire.experiment import load_prepared, output_paths, subsample_keep_frauds
 from ghostwire.models.base import Detector
 from ghostwire.models.lgbm import LGBMDetector
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all
+from ghostwire.phase2 import (
+    add_run_args,
+    load_resumable,
+    load_run_config,
+    make_signature,
+    write_result,
+)
 from ghostwire.seeding import set_global_seed
 
 
@@ -55,12 +61,15 @@ def apply_trigger(record: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
-def _records(prepared: Any, split: str) -> list[dict[str, Any]]:
+def _records(prepared: Any, split: str, *, fraud_only: bool = False) -> list[dict[str, Any]]:
+    frame = prepared.raw_split(split)
+    if fraud_only:
+        frame = frame[frame["isFraud"] == 1]
     columns = [
         "step", "type", "amount", "nameOrig", "oldbalanceOrg", "newbalanceOrig",
         "nameDest", "oldbalanceDest", "newbalanceDest", "isFraud", "txn_id",
     ]
-    return prepared.raw_split(split)[columns].to_dict("records")
+    return frame[columns].sort_values("txn_id").to_dict("records")
 
 
 def _score_summary(
@@ -80,34 +89,56 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models-config", default="configs/models.yaml")
     parser.add_argument("--eval-config", default="configs/eval.yaml")
     parser.add_argument("--threat-config", default="configs/threat_model.yaml")
-    parser.add_argument("--samples", type=int, default=300)
-    parser.add_argument("--budget", type=int, default=25)
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--samples", type=int, default=None)
+    parser.add_argument("--budget", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=None)
+    add_run_args(parser)
     args = parser.parse_args(argv)
 
+    run_cfg = load_run_config(args.run_config, smoke=args.smoke)
     data_cfg = load_config(args.data_config)
     models_cfg = load_config(args.models_config)
     eval_cfg = load_config(args.eval_config)
     threat_cfg = load_config(args.threat_config)
-    seed = int(data_cfg.get("seed", 1337))
-    set_global_seed(seed)
+    seed = int(run_cfg.get("seed", data_cfg.get("seed", 1337)))
+    samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
+    budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
+    workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    subsample_rows = int(run_cfg["poisoning_subsample_rows"])
+    title = "poisoning"
+    signature = make_signature(
+        title,
+        samples=samples,
+        budget=budget,
+        subsample_rows=subsample_rows,
+        seed=seed,
+    )
 
-    prepared = load_prepared(data_cfg, synthetic=False)
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
+    out_path = results_dir / "poisoning_results.json"
+    existing, complete = load_resumable(out_path, signature)
+    if complete and not args.force:
+        print(f"[{title}] skip: {out_path} already complete for this config", flush=True)
+        return 0
+
+    set_global_seed(seed)
+    prepared = load_prepared(data_cfg, synthetic=False)
     detectors = load_all(models_dir)
     cost_model = _cost_model(eval_cfg)
     fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
     lgbm_params = models_cfg["lgbm"]
 
-    X_train, y_train = prepared.X("train"), prepared.y("train")
+    X_train_full, y_train_full = prepared.X("train"), prepared.y("train")
+    X_train, y_train = subsample_keep_frauds(X_train_full, y_train_full, subsample_rows)
+    print(f"poisoning fit rows={len(X_train):,} frauds={int(y_train.sum()):,} "
+          f"(cap={subsample_rows:,})", flush=True)
     extractor = FeatureExtractor(prepared.history, window=prepared.history.window)
     n_rows = int(len(y_train))
     n_frauds = int(y_train.sum())
     rng = np.random.default_rng(seed)
 
     # Trigger features for test frauds (used by the backdoor scenarios).
-    test_fraud_records = [r for r in _records(prepared, "test") if int(r["isFraud"]) == 1]
-    test_records_sorted = sorted(test_fraud_records, key=lambda r: int(r["txn_id"]))
+    test_records_sorted = _records(prepared, "test", fraud_only=True)
     triggered_records = [apply_trigger(r) for r in test_records_sorted]
     X_test_triggered = extractor(triggered_records)
     y_test = prepared.y("test")
@@ -124,7 +155,34 @@ def main(argv: list[str] | None = None) -> int:
     median_legit = float(np.median(legit_scores))
     all_scores = iforest.score(X_train)
 
-    scenarios: dict[str, Any] = {}
+    payload: dict[str, Any] = existing if existing is not None else {}
+    payload.update(
+        {
+            "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "git_commit": git_commit(),
+            "host": {"python": platform.python_version(), "platform": platform.platform()},
+            "dataset": data_cfg["dataset"]["name"],
+            "seed": seed,
+            "attack": {"samples": samples, "query_budget": budget, "workers": workers},
+            "poisoning_subsample_rows": subsample_rows,
+            "trigger": (
+                "type=TRANSFER; oldbalanceOrg>=amount; oldbalanceDest=0; newbalanceDest=amount"
+            ),
+            "defence_filter": {
+                "method": "IsolationForest outlier/influence filter",
+                "high_cut_legit_score_q999": high_cut,
+                "median_legit_score": median_legit,
+                "rule": (
+                    "remove legit-labelled rows with IsolationForest score above q99.9 of "
+                    "clean legit training rows, and fraud-labelled rows scoring below the "
+                    "clean legit median"
+                ),
+            },
+            "run_signature": signature,
+            "complete": False,
+        }
+    )
+    scenarios: dict[str, Any] = payload.setdefault("scenarios", {})
 
     def run_scenario(
         label: str,
@@ -132,6 +190,9 @@ def main(argv: list[str] | None = None) -> int:
         y_fit: np.ndarray,
         poison_info: dict[str, Any],
     ) -> None:
+        if label in scenarios and not args.force:
+            print(f"[{label}] already recorded; continuing", flush=True)
+            return
         print(f"[{label}] fitting poisoned model ...", flush=True)
         model = LGBMDetector(lgbm_params, seed=seed).fit(X_fit, y_fit)
         selection = metrics.select_threshold_min_cost(
@@ -143,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{label}] adaptive attack ...", flush=True)
         attack = _adaptive_asr(
             prepared, model, threshold, threat_cfg, seed=seed,
-            samples=args.samples or None, budget=args.budget, workers=args.workers,
+            samples=samples or None, budget=budget, workers=workers,
         )
 
         # Backdoor success on triggered test frauds.
@@ -192,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{label}] adaptive attack vs defended model ...", flush=True)
         d_attack = _adaptive_asr(
             prepared, defended, d_threshold, threat_cfg, seed=seed,
-            samples=args.samples or None, budget=args.budget, workers=args.workers,
+            samples=samples or None, budget=budget, workers=workers,
         )
         d_triggered = defended.score(X_test_triggered) < d_threshold
         d_backdoor = {
@@ -220,7 +281,8 @@ def main(argv: list[str] | None = None) -> int:
                 "backdoor": d_backdoor,
             },
         }
-        print(f"[{label}] done: clean recall={clean['test']['recall']:.4f} "
+        write_result(out_path, payload)
+        print(f"[{label}] done and saved: clean recall={clean['test']['recall']:.4f} "
               f"cost/1k={clean['test']['cost_per_1k']:.2f} "
               f"ASR={attack['asr_detected']:.4f} "
               f"backdoor_all={backdoor['backdoor_bypass_rate_all']:.4f}", flush=True)
@@ -242,10 +304,7 @@ def main(argv: list[str] | None = None) -> int:
         run_scenario(f"label_flip_{int(fraction * 100)}pct", X_train, y_poison, info)
 
     # ---------------------------------------------------------------- backdoor
-    train_fraud_records = [
-        r for r in _records(prepared, "train") if int(r["isFraud"]) == 1
-    ]
-    train_fraud_records.sort(key=lambda r: int(r["txn_id"]))
+    train_fraud_records = _records(prepared, "train", fraud_only=True)
     fraud_rng = np.random.default_rng(seed + 1)
     for fraction in (0.01, 0.05):
         n_poison = max(1, int(round(fraction * n_frauds)))
@@ -267,30 +326,9 @@ def main(argv: list[str] | None = None) -> int:
         }
         run_scenario(f"backdoor_{int(fraction * 100)}pct", X_fit, y_fit, info)
 
-    payload: dict[str, Any] = {
-        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
-        "host": {"python": platform.python_version(), "platform": platform.platform()},
-        "dataset": data_cfg["dataset"]["name"],
-        "seed": seed,
-        "attack": {"samples": args.samples, "query_budget": args.budget, "workers": args.workers},
-        "trigger": (
-            "type=TRANSFER; oldbalanceOrg>=amount; oldbalanceDest=0; newbalanceDest=amount"
-        ),
-        "defence_filter": {
-            "method": "IsolationForest outlier/influence filter",
-            "high_cut_legit_score_q999": high_cut,
-            "median_legit_score": median_legit,
-            "rule": (
-                "remove legit-labelled rows with IsolationForest score above q99.9 of "
-                "clean legit training rows, and fraud-labelled rows scoring below the "
-                "clean legit median"
-            ),
-        },
-        "scenarios": scenarios,
-    }
-    save_json(payload, results_dir / "poisoning_results.json")
-    print(f"wrote {results_dir / 'poisoning_results.json'}")
+    payload["complete"] = True
+    write_result(out_path, payload)
+    print(f"wrote {out_path}", flush=True)
     return 0
 
 
