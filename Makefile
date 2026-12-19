@@ -13,7 +13,7 @@ PY      ?= $(VENV_PY)
 CONFIG  ?= configs
 
 .PHONY: all venv data features train eval attack render test lint fmt serve clean \
-        ci-synthetic help
+        ci-synthetic help up down demo gateway-serve ui-dev ui-build
 
 help:
 	@echo "make venv        - create .venv and install the package with dev deps"
@@ -26,6 +26,12 @@ help:
 	@echo "make test        - pytest"
 	@echo "make lint        - ruff check"
 	@echo "make serve       - run the scoring API on 127.0.0.1:8000"
+	@echo "make up          - docker compose up (api, ui, postgres)"
+	@echo "make down        - docker compose down"
+	@echo "make demo        - seed the running API and run a sample attack"
+	@echo "make gateway-serve - run the Phase 3 gateway API locally"
+	@echo "make ui-dev      - run the Vite dashboard on 127.0.0.1:5173"
+	@echo "make ui-build    - build the dashboard for production"
 
 $(VENV_PY): pyproject.toml
 	python -m venv .venv
@@ -63,6 +69,24 @@ fmt: venv
 
 serve: venv
 	$(PY) -m uvicorn ghostwire.api.main:app --host 127.0.0.1 --port 8000
+
+gateway-serve: venv
+	$(PY) -m uvicorn ghostwire.api.main:app --host 127.0.0.1 --port 8000
+
+up:
+	docker compose up --build -d
+
+down:
+	docker compose down
+
+demo: venv
+	$(PY) scripts/seed_demo.py --api-url http://127.0.0.1:8000
+
+ui-dev:
+	cd ui && npm install && npm run dev
+
+ui-build:
+	cd ui && npm install && npm run build
 
 # Fast CI path: synthetic fixture only. Never writes to results/.
 ci-synthetic: venv

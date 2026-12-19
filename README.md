@@ -15,9 +15,12 @@ nothing is hand-entered.
 ## Status
 
 **Phase 1 complete** — data → features → models → evaluation → attacks → API → tests.
-A minimal Phase 2 slice (adversarially trained LightGBM, with before/after recall and
-adaptive-attack ASR) is measured in `results/tables/defence_results.md`. Broader defences,
-gateway integration and a mutable ledger are later phases and are not built yet.
+**Phase 2 complete** — validity audit, fraud-utility floor, seed CIs, fusion rules,
+query monitor, iterative adversarial training, feature hardening and poisoning slices.
+**Phase 3 complete** — secure gateway (API keys, roles, rate limits, idempotency),
+three-way decisions with persistence (SQLite or Postgres), a tamper-evident Ed25519
+hash-chained ledger, an analyst case queue with SHAP explanations, a live attack lab,
+a React dashboard in `ui/`, and packaging with docker-compose.
 
 The detection pipeline, attack suite and API are implemented, unit-tested, and have been
 run end to end on the full PaySim dataset; every number below comes from that run. The
@@ -484,6 +487,113 @@ Adaptive attack: `adaptive_hopskipjump`, query budget 25, 1,000 test frauds. Adv
 | lgbm (adversarial training) | 0.000005 | 0.9727 | 0.9948 | 0.7087 | 0.9948 | 1102.86 | 84.02% | 83.80% | 995 / 1,000 |
 <!-- RESULTS:END -->
 
+## Phase 3: secure gateway, ledger and dashboard
+
+```
+React dashboard (/ui, Vite + TypeScript + Tailwind)
+   │  X-API-Key (service / analyst / admin) · Idempotency-Key
+   ▼
+FastAPI gateway (ghostwire/api)
+   ├─ auth + roles + per-key rate limit (auth.py)
+   ├─ query monitor + ensemble  ──► APPROVE | REVIEW | BLOCK (gateway.py)
+   ├─ SQLAlchemy store: sqlite (default) or Postgres (docker-compose)
+   │    api_keys · transactions · decisions · cases · ledger_blocks
+   ├─ Ed25519 hash-chained ledger (ledger.py) ──► GET /v1/ledger/verify
+   ├─ analyst cases + TreeSHAP explanations (explain.py)
+   └─ attack lab (ghostwire/lab/attack_lab.py) ──► PGD / HSJ live, ASR OFF vs ON
+```
+
+- **Auth and roles.** API keys are stored as SHA-256 hashes in `api_keys`. Roles are
+  ordered `service < analyst < admin`. Every key has a per-minute sliding-window rate
+  limit; over-limit calls return `429` with `Retry-After`.
+- **Idempotency and validation.** `POST /v1/transactions` accepts an `Idempotency-Key`
+  header; a repeated key from the same API key returns the stored decision with
+  `replayed: true`. The request schema forbids extra fields.
+- **Transactions and decisions.** `POST /v1/transactions` runs the query monitor and the
+  ensemble, then returns `APPROVE`, `REVIEW` or `BLOCK` with the score, frozen
+  threshold, model version and artifact sha256. The review band is
+  `[0.5 × threshold, threshold)`; a query-monitor probing flag blocks the transaction.
+  APPROVE appends a ledger block. REVIEW and BLOCK create a case with a TreeSHAP
+  explanation of the LightGBM detector.
+- **Tamper-evident ledger.** Each block hashes `index, tx_hash, decision,
+  model_version, model_sha256, timestamp, prev_hash` with SHA-256 and is signed with
+  Ed25519. `GET /v1/ledger/verify` recomputes the whole chain and reports the first
+  broken block. `POST /v1/ledger/tamper` tampers with a block on an in-memory copy only.
+- **Analyst cases.** List, view, approve and reject cases. Feedback and the analyst note
+  are stored on the case for retraining. A case approval appends a `CASE_APPROVE` block.
+- **Dashboard (`ui/`).** Five pages: Live Monitor, Case Queue (SHAP bar chart,
+  approve/reject), Attack Lab (PGD or HopSkipJump, ASR OFF vs ON, ASR vs query budget),
+  Ledger (verify chain, tamper demo on a copy, model hash per block) and Model Cards
+  (metrics read from `results/*.json`). Every number on screen comes from a live API call.
+- **CORS** is locked to `GHOSTWIRE_UI_ORIGIN` (comma-separated; default
+  `http://localhost:5173,http://127.0.0.1:5173`).
+
+### Run locally
+
+```bash
+pip install -e .                     # Python >= 3.11, includes gateway dependencies
+make gateway-serve                   # API on 127.0.0.1:8000
+cd ui && npm install && npm run dev  # dashboard on http://localhost:5173
+python scripts/seed_demo.py          # seed real test-split rows, run a sample PGD attack
+```
+
+Open <http://localhost:5173>. Put an API key in the header field (it is stored in the
+browser's localStorage).
+
+### Run with Docker
+
+```bash
+make up      # docker compose up --build -d (api :8000, ui :5173, postgres :5432)
+make demo    # seed the running API and run a sample attack
+make down
+```
+
+The compose file mounts `data/`, `models_store/` and `results/` from the host. The
+first `make demo` builds `data/processed/attack_lab_samples.json` (80 real test-split
+fraud rows) when it is missing; this needs the prepared PaySim data.
+
+| Role | Env var | Demo default | Can do |
+| --- | --- | --- | --- |
+| service | `GHOSTWIRE_SERVICE_KEY` | `gw_service_demo_key` | submit and list transactions, read ledger, verify chain, model cards |
+| analyst | `GHOSTWIRE_ANALYST_KEY` | `gw_analyst_demo_key` | service actions + case queue, approve/reject, attack lab |
+| admin | `GHOSTWIRE_ADMIN_KEY` | `gw_admin_demo_key` | every route, including the tamper demo |
+
+Other settings: `GHOSTWIRE_DATABASE_URL` (default `sqlite:///./ghostwire_gateway.db`;
+compose sets a Postgres URL), `GHOSTWIRE_UI_ORIGIN`, `GHOSTWIRE_LEDGER_KEY_PATH`,
+`GHOSTWIRE_RESULTS_DIR`, `GHOSTWIRE_REVIEW_RATIO`.
+
+### Gateway API
+
+| Method | Path | Minimum role | Purpose |
+| --- | --- | --- | --- |
+| GET | `/v1/health` | public | model hashes and readiness |
+| POST | `/v1/score` | public | Phase 1 detector scores |
+| GET | `/v1/auth/me` | service | role and rate limit of the presented key |
+| POST | `/v1/transactions` | service | score + decide + persist (APPROVE / REVIEW / BLOCK) |
+| GET | `/v1/transactions` | service | latest transactions (live monitor) |
+| GET | `/v1/cases` | analyst | list cases |
+| GET | `/v1/cases/{id}` | analyst | case detail with SHAP explanation |
+| POST | `/v1/cases/{id}/approve` | analyst | approve, store feedback, append ledger block |
+| POST | `/v1/cases/{id}/reject` | analyst | reject and store feedback |
+| GET | `/v1/ledger` | service | ledger blocks |
+| GET | `/v1/ledger/verify` | service | recompute chain, verify signatures, find first broken block |
+| POST | `/v1/ledger/tamper` | admin | tamper demo on an in-memory copy |
+| GET | `/v1/models/cards` | service | model-card metrics from `results/*.json` |
+| GET | `/v1/attack-lab/status` | analyst | whether attack sample data is ready |
+| POST | `/v1/attack-lab/run` | analyst | run PGD or HopSkipJump live, ASR OFF vs ON |
+
+## Screenshots
+
+Placeholders — add screenshots to `docs/screenshots/`:
+
+| Page | File | Shows |
+| --- | --- | --- |
+| Live Monitor | `docs/screenshots/live-monitor.png` | transaction stream, verdicts, probing alerts |
+| Case Queue | `docs/screenshots/case-queue.png` | case detail with SHAP bar chart and decisions |
+| Attack Lab | `docs/screenshots/attack-lab.png` | ASR OFF vs ON and ASR vs query budget |
+| Ledger | `docs/screenshots/ledger.png` | blocks, verify result, tamper demo on a copy |
+| Model Cards | `docs/screenshots/model-cards.png` | baseline, attack and defence metrics |
+
 ## API
 
 ```bash
@@ -516,6 +626,21 @@ swapped or stale model is visible.
 - **Defences are narrow so far.** Only one Phase 2 slice is measured: adversarial
   training of LightGBM (`results/tables/defence_results.md`). Input sanitisation,
   detector diversity and broader adaptive retraining are not built yet.
+
+Phase 3 gaps:
+
+- **Attack lab is bounded and in-process.** It runs on the API's loaded detectors and
+  thresholds (the same scoring path as `POST /v1/transactions`) and uses at most 80
+  real test-split fraud rows. PGD is fast; HopSkipJump takes about 5 seconds per sample
+  per query budget.
+- **Rate limits are per process.** The sliding window lives in memory; multiple API
+  replicas would need a shared store such as Redis.
+- **Ledger key is a local file.** The Ed25519 private key is created under
+  `models_store/`; a production deployment should use a KMS or HSM.
+- **No schema migrations.** Tables are created with SQLAlchemy `create_all`.
+- **SHAP covers LightGBM only.** Case explanations use the LightGBM detector while the
+  verdict uses the ensemble.
+- **Idempotency has no TTL** and is scoped per API key.
 
 
 

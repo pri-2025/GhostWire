@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: gw
+      POSTGRES_PASSWORD: gw
+      POSTGRES_DB: ghostwire
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gw -d ghostwire"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      GHOSTWIRE_DATABASE_URL: postgresql+psycopg://gw:gw@postgres:5432/ghostwire
+      GHOSTWIRE_UI_ORIGIN: ${GHOSTWIRE_UI_ORIGIN:-http://localhost:5173}
+      GHOSTWIRE_SERVICE_KEY: ${GHOSTWIRE_SERVICE_KEY:-gw_service_demo_key}
+      GHOSTWIRE_ANALYST_KEY: ${GHOSTWIRE_ANALYST_KEY:-gw_analyst_demo_key}
+      GHOSTWIRE_ADMIN_KEY: ${GHOSTWIRE_ADMIN_KEY:-gw_admin_demo_key}
+      GHOSTWIRE_LEDGER_KEY_PATH: models_store/ledger_signing_key.pem
+      GHOSTWIRE_RESULTS_DIR: results
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./models_store:/app/models_store
+      - ./results:/app/results
+
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-http://localhost:8000}
+        VITE_API_KEY: ${VITE_API_KEY:-gw_admin_demo_key}
+    depends_on:
+      - api
+    ports:
+      - "5173:80"
+
+volumes:
+  pgdata:
