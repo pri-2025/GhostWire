@@ -337,28 +337,65 @@ Seeds: [1337, 2027, 42]; 200 test frauds; black-box budgets [25]. The 95% CI is 
 
 Window 20 queries, near-duplicate L2 distance < 0.5 in standardised feature space, flag at >= 5 close earlier queries, action `block`.
 
-Sample sizes: legitimate replay subsamples whole account histories up to 2,000 queries; unmonitored HopSkipJump uses 5 frauds, monitored uses 5, spreading uses 5.
+Sample sizes: legitimate replay subsamples whole account histories up to 100,000 queries; unmonitored HopSkipJump uses 200 frauds, monitored uses 100, spreading uses 100.
 
 | Setting | Samples | ASR detected | Run detection rate | Identity flag rate | Row flag rate | Blocked queries |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Legitimate replay (test) | 2,000 rows of 914,611 | - | - | 0.00% | 0.00% | 0 / 2,000 |
-| HopSkipJump Unmonitored | 5 | 80.00% | n/a | - | - | 0 |
-| HopSkipJump Monitored (one account) | 5 | 0.00% | 0.6000 | - | - | 171 |
-| HopSkipJump Monitoring + spreading | 5 | 80.00% | n/a | - | - | 0 |
+| Legitimate replay (test) | 100,000 rows of 914,611 | - | - | 0.00% | 0.00% | 0 / 100,000 |
+| HopSkipJump Unmonitored | 200 | 67.00% | n/a | - | - | 0 |
+| HopSkipJump Monitored (one account) | 100 | 0.00% | 0.6300 | - | - | 12,063 |
+| HopSkipJump Monitoring + spreading | 100 | 63.00% | n/a | - | - | 0 |
 
-Spreading attacker cost: 6.80 identities per transaction (8.50 per evasion, 6800.0 per 1,000 frauds; quota 5 queries per identity).
+Spreading attacker cost: 14.97 identities per transaction (23.76 per evasion, 14970.0 per 1,000 frauds; quota 5 queries per identity).
 
 ### Iterative adversarial training
 
-not yet run (missing `results/iterative_training_results.json`).
+| Model | Threshold | Test recall | Test FPR | Test precision | Test cost / 1k | FP / FN | Review cost | Missed-amount cost (capped) | ASR detected |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clean LightGBM | 0.000003 | 0.9998 | 0.0102 | 0.2996 | 190.38 | 9,361 / 1 | 74888.00 | 100000.00 | 62.00% |
+| 1,000-row slice | 1.000000 | 0.9863 | 0.0001 | 0.9729 | 4573.05 | 110 / 55 | 880.00 | 4200000.00 | 69.70% |
+| Iterative (3 rounds) | 0.000025 | 0.9998 | 0.0019 | 0.6997 | 123.83 | 1,719 / 1 | 13752.00 | 100000.00 | 85.00% |
+
+| Round | Cumulative evasions | Fit rows | Fit frauds | Threshold | Val cost / 1k |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 25 | 4,463,612 | 3,668 | 0.000032 | 15.45 |
+| 2 | 50 | 4,463,637 | 3,693 | 0.000022 | 15.45 |
+| 3 | 75 | 4,463,662 | 3,718 | 0.000025 | 15.45 |
+
+Earlier published 1,000-row slice (from `results/defence_results.json`): test cost / 1k moved 123.74 -> 1102.86; missed frauds 1 -> 21; false alarms 1709 -> 1638; ASR detected 89.20% -> 84.02%.
 
 ### Feature hardening
 
-not yet run (missing `results/feature_hardening_results.json`).
+| Mutable feature | Mean |score change| | Median |score change| | Legitimate median |
+| --- | ---: | ---: | ---: |
+| error_orig | 0.8151 | 1.0000 | -69038.2891 |
+| type_CASH_OUT | 0.1691 | 0.0000 | 0.0000 |
+| log_amount | 0.0306 | 0.0000 | 11.2219 |
+| error_dest | 0.0241 | 0.0000 | 3429.0400 |
+| log_orig_balance | 0.0153 | 0.0000 | 9.5478 |
+| type_TRANSFER | 0.0136 | 0.0000 | 0.0000 |
+| log_dest_balance | 0.0135 | 0.0000 | 11.8234 |
+| amount_to_orig_balance | 0.0030 | 0.0000 | 6.4970 |
+| hour_cos | 0.0028 | 0.0000 | -0.5000 |
+| hour_sin | 0.0015 | 0.0000 | -0.7071 |
+
+| Variant | Threshold | Test recall | Test FPR | Test precision | Test cost / 1k | Adaptive ASR detected |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| clean | 0.000003 | 0.9998 | 0.0102 | 0.2996 | 190.38 | 62.50% |
+| drop_top1 | 0.000013 | 0.9990 | 0.0019 | 0.6924 | 402.20 | 82.00% |
+| drop_top3 | 0.000216 | 0.9990 | 0.0018 | 0.7094 | 347.19 | 88.00% |
+| cap_top3 | 0.000024 | 0.9998 | 0.0019 | 0.7009 | 123.74 | 69.50% |
 
 ### Poisoning (label-flip and backdoor)
 
-not yet run (missing `results/poisoning_results.json`).
+Trigger: type=TRANSFER; oldbalanceOrg>=amount; oldbalanceDest=0; newbalanceDest=amount. Defence: remove legit-labelled rows with IsolationForest score above q99.9 of clean legit training rows, and fraud-labelled rows scoring below the clean legit median.
+
+| Scenario | Clean recall | Clean precision | Clean FPR | Clean cost / 1k | Adaptive ASR | Backdoor bypass (all) | Rows removed | Filtered recall | Filtered cost / 1k | Filtered ASR | Filtered backdoor bypass |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| label_flip_1pct | 0.9998 | 0.6763 | 0.0021 | 125.55 | 64.00% | 0.02% | 3,146 | 0.9983 | 453.95 | 78.00% | 1.20% |
+| label_flip_5pct | 0.9993 | 0.6965 | 0.0019 | 124.05 | 46.50% | 0.17% | 13,076 | 0.9978 | 128.52 | 51.50% | 0.15% |
+| backdoor_1pct | 1.0000 | 0.7103 | 0.0018 | 14.23 | 61.00% | 0.02% | 698 | 1.0000 | 17.17 | 63.50% | 0.02% |
+| backdoor_5pct | 1.0000 | 0.7084 | 0.0018 | 14.36 | 75.00% | 2.05% | 699 | 1.0000 | 17.30 | 62.00% | 0.02% |
 
 ### Adversarial training slice (legacy Phase 2)
 
