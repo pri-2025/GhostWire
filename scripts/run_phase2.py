@@ -19,6 +19,7 @@ from ghostwire.phase2 import load_run_config
 
 STAGES: tuple[tuple[str, str], ...] = (
     ("calibrate_thresholds", "scripts/calibrate_thresholds.py"),
+    ("validity", "scripts/audit_validity.py"),
     ("utility_attack", "scripts/run_utility_attack.py"),
     ("seed_sensitivity", "scripts/run_seed_sensitivity.py"),
     ("fusion", "scripts/run_fusion.py"),
@@ -30,7 +31,7 @@ STAGES: tuple[tuple[str, str], ...] = (
 )
 
 NO_RUN_ARGS = {"render"}
-NO_WORKERS = {"calibrate_thresholds", "render"}
+NO_WORKERS = {"calibrate_thresholds", "validity", "render"}
 
 
 def _command(

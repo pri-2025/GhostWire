@@ -28,6 +28,13 @@ from run_feature_hardening import _adaptive_asr
 from ghostwire.attacks.extract import FeatureExtractor
 from ghostwire.config import load_config
 from ghostwire.eval import metrics
+from ghostwire.eval.operating import (
+    attach_test_metrics,
+    configured_fprs,
+    merge_attack_points,
+    threshold_map,
+    threshold_points,
+)
 from ghostwire.experiment import load_prepared, output_paths, subsample_keep_frauds
 from ghostwire.models.base import Detector
 from ghostwire.models.lgbm import LGBMDetector
@@ -105,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
     workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
     subsample_rows = int(run_cfg["poisoning_subsample_rows"])
+    val_fprs = configured_fprs(run_cfg)
     title = "poisoning"
     signature = make_signature(
         title,
@@ -112,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
         budget=budget,
         subsample_rows=subsample_rows,
         seed=seed,
+        operating_points=val_fprs,
+        version=2,
     )
 
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
@@ -127,6 +137,27 @@ def main(argv: list[str] | None = None) -> int:
     cost_model = _cost_model(eval_cfg)
     fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
     lgbm_params = models_cfg["lgbm"]
+
+    y_val, val_amounts = prepared.y("val"), prepared.amounts("val")
+    y_test, test_amounts = prepared.y("test"), prepared.amounts("test")
+
+    def build_points(
+        model: Detector, selection: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Select operating thresholds on validation and score test at each."""
+        val_scores = model.score(prepared.X("val"))
+        points = threshold_points(
+            y_val, val_scores, val_amounts, cost_model, val_fprs, cost_selection=selection
+        )
+        attach_test_metrics(
+            points,
+            y_test,
+            model.score(prepared.X("test")),
+            test_amounts,
+            cost_model,
+            fpr_points,
+        )
+        return points
 
     X_train_full, y_train_full = prepared.X("train"), prepared.y("train")
     X_train, y_train = subsample_keep_frauds(X_train_full, y_train_full, subsample_rows)
@@ -165,6 +196,17 @@ def main(argv: list[str] | None = None) -> int:
             "seed": seed,
             "attack": {"samples": samples, "query_budget": budget, "workers": workers},
             "poisoning_subsample_rows": subsample_rows,
+            "operating_points": {
+                "val_fprs": val_fprs,
+                "threshold_selection": "validation split only (fixed val FPR + min cost)",
+            },
+            "config": {
+                "samples": samples,
+                "query_budget": budget,
+                "workers": workers,
+                "poisoning_subsample_rows": subsample_rows,
+                "operating_points": val_fprs,
+            },
             "trigger": (
                 "type=TRANSFER; oldbalanceOrg>=amount; oldbalanceDest=0; newbalanceDest=amount"
             ),
@@ -200,12 +242,15 @@ def main(argv: list[str] | None = None) -> int:
             cost_model,
         )
         threshold = float(selection["threshold"])
+        clean_points = build_points(model, selection)
         clean = _score_summary(model, prepared, threshold, cost_model, fpr_points)
         print(f"[{label}] adaptive attack ...", flush=True)
         attack = _adaptive_asr(
             prepared, model, threshold, threat_cfg, seed=seed,
             samples=samples or None, budget=budget, workers=workers,
+            operating_points=threshold_map(clean_points),
         )
+        merge_attack_points(clean_points, attack["asr_by_operating_point"])
 
         # Backdoor success on triggered test frauds.
         triggered_scores = model.score(X_test_triggered)
@@ -249,12 +294,15 @@ def main(argv: list[str] | None = None) -> int:
             prepared.amounts("val"), cost_model,
         )
         d_threshold = float(d_selection["threshold"])
+        d_points = build_points(defended, d_selection)
         d_clean = _score_summary(defended, prepared, d_threshold, cost_model, fpr_points)
         print(f"[{label}] adaptive attack vs defended model ...", flush=True)
         d_attack = _adaptive_asr(
             prepared, defended, d_threshold, threat_cfg, seed=seed,
             samples=samples or None, budget=budget, workers=workers,
+            operating_points=threshold_map(d_points),
         )
+        merge_attack_points(d_points, d_attack["asr_by_operating_point"])
         d_triggered = defended.score(X_test_triggered) < d_threshold
         d_backdoor = {
             "triggered_undetected": int(d_triggered.sum()),
@@ -266,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
             "clean": {
                 "threshold": threshold,
                 "threshold_selection": selection,
+                "operating_points": clean_points,
                 "val": clean["val"],
                 "test": clean["test"],
             },
@@ -275,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
                 "removed": removed,
                 "threshold": d_threshold,
                 "threshold_selection": d_selection,
+                "operating_points": d_points,
                 "val": d_clean["val"],
                 "test": d_clean["test"],
                 "attack": d_attack,
@@ -286,6 +336,19 @@ def main(argv: list[str] | None = None) -> int:
               f"cost/1k={clean['test']['cost_per_1k']:.2f} "
               f"ASR={attack['asr_detected']:.4f} "
               f"backdoor_all={backdoor['backdoor_bypass_rate_all']:.4f}", flush=True)
+
+    # ------------------------------------------------------- no-poison baseline
+    run_scenario(
+        "no_poison_baseline",
+        X_train,
+        y_train,
+        {
+            "type": "none",
+            "fraction": 0.0,
+            "poisoned_rows": 0,
+            "note": "clean model fitted on the same training subsample without poisoning",
+        },
+    )
 
     # ------------------------------------------------------------- label flips
     for fraction in (0.01, 0.05):

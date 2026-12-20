@@ -130,13 +130,16 @@ laptop; the attack stage (mostly HopSkipJump) dominates the total. `make ci-synt
 runs the same pipeline on the CI fixture; it writes to `.synthetic_run/` and its numbers
 are never reported.
 
-`make phase2` runs, in order: `calibrate_thresholds`, `utility_attack`,
+`make phase2` runs, in order: `calibrate_thresholds`, `validity`, `utility_attack`,
 `seed_sensitivity`, `fusion`, `query_monitor`, `iterative_training`,
 `feature_hardening`, `poisoning` and `render`. Every size, budget, seed and subsample
 limit comes from `configs/phase2_run.yaml`; `make phase2-smoke` applies the `smoke`
-overrides. Each stage writes its log to `results/logs/<stage>.log`, its result JSON
-incrementally, and is skipped when that JSON already exists for the same config, so a
-crashed run can be resumed by running the same command again.
+overrides. The fusion, iterative training, feature hardening and poisoning comparisons
+evaluate every variant, including a clean baseline, at the same validation operating
+points: 1% and 0.2% validation FPR plus the validation cost-optimal threshold. Each
+stage writes its log to `results/logs/<stage>.log`, its result JSON incrementally, and
+is skipped when that JSON already exists for the same config, so a crashed run can be
+resumed by running the same command again.
 
 ### Getting the data
 

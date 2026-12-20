@@ -12,6 +12,8 @@ import platform
 from datetime import UTC, datetime
 from typing import Any
 
+import numpy as np
+
 from ghostwire.attacks.blackbox import hopskipjump
 from ghostwire.attacks.constraints import batch_violations
 from ghostwire.attacks.runner import build_context, score_coordinates
@@ -22,9 +24,11 @@ from ghostwire.defences.adversarial_training import (
     fit_adversarially_trained_lgbm,
 )
 from ghostwire.eval import metrics
+from ghostwire.eval.operating import asr_points
 from ghostwire.eval.plots import save_json
 from ghostwire.eval.render import render_defence_table
 from ghostwire.experiment import load_prepared, output_paths
+from ghostwire.features.registry import FEATURE_ORDER
 from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
 from ghostwire.models.store import load_all, load_thresholds
@@ -73,6 +77,7 @@ def _adaptive_attack(
     max_samples: int | None,
     workers: int,
     seed: int,
+    operating_points: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run HopSkipJump against ``detector`` itself and measure ASR."""
     detectors = {"lgbm": detector}
@@ -99,7 +104,7 @@ def _adaptive_attack(
     scores = score_coordinates(context, crafted)["lgbm"]
     detected = context.detected_before["lgbm"]
     denominator = int(detected.sum())
-    return {
+    result = {
         "name": "adaptive_hopskipjump",
         "query_budget": int(query_budget),
         "n_fraud": context.n_fraud,
@@ -118,6 +123,18 @@ def _adaptive_attack(
         ),
         "workers": int(workers),
     }
+    if operating_points:
+        stored = prepared.features.loc[
+            context.txn_ids, list(FEATURE_ORDER)
+        ].to_numpy(dtype=np.float32)
+        before_scores = detector.score(stored)
+        point_records = {
+            key: {"threshold": float(value)} for key, value in operating_points.items()
+        }
+        result["asr_by_operating_point"] = asr_points(
+            before_scores, scores, point_records
+        )
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

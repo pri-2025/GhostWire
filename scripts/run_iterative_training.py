@@ -3,9 +3,11 @@
 
 Each round re-crafts HopSkipJump evasions on training frauds against the current
 model, adds them with the fraud label, and refits LightGBM on clean + all
-adversarial rows accumulated so far. The adversarial share is a configured
-fraction of the augmented fraud rows. Thresholds are always selected on validation
-by minimum expected cost. Writes results/iterative_training_results.json.
+adversarial rows accumulated so far. The number of evasions per round is a
+configured share (``adversarial_share``) of the clean training frauds, and the
+added evasions accumulate across rounds. Every model is evaluated on the same
+validation-selected operating points: fixed validation FPR thresholds and the
+cost-optimal threshold. Writes results/iterative_training_results.json.
 """
 
 from __future__ import annotations
@@ -26,6 +28,13 @@ from ghostwire.defences.adversarial_training import (
     fit_adversarially_trained_lgbm,
 )
 from ghostwire.eval import metrics
+from ghostwire.eval.operating import (
+    attach_test_metrics,
+    configured_fprs,
+    merge_attack_points,
+    threshold_map,
+    threshold_points,
+)
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.models.base import Detector, ThresholdBundle
 from ghostwire.models.registry import git_commit
@@ -114,21 +123,24 @@ def main(argv: list[str] | None = None) -> int:
 
     iter_cfg = run_cfg["iterative_training"]
     rounds = int(iter_cfg["rounds"])
-    per_round = int(iter_cfg["evasions_per_round"])
+    adversarial_share = float(iter_cfg.get("adversarial_share", 0.05))
     slice_n = int(iter_cfg["one_round_slice_evasions"])
     budget = int(run_cfg["hsj_budget"])
     samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
     workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
     max_test = samples or None
+    val_fprs = configured_fprs(run_cfg)
     title = "iterative_training"
     signature = make_signature(
         title,
         rounds=rounds,
-        evasions_per_round=per_round,
+        adversarial_share=adversarial_share,
         one_round_slice_evasions=slice_n,
         samples=samples,
         budget=budget,
         seed=seed,
+        operating_points=val_fprs,
+        version=2,
     )
 
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
@@ -148,8 +160,37 @@ def main(argv: list[str] | None = None) -> int:
     fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
 
     clean_frauds = int(prepared.y("train").sum())
+    per_round = max(1, int(round(adversarial_share * clean_frauds)))
     print(f"clean train frauds={clean_frauds}, rounds={rounds}, "
-          f"per-round evasions={per_round}, slice evasions={slice_n}", flush=True)
+          f"adversarial_share={adversarial_share:g} -> per-round evasions={per_round}, "
+          f"slice evasions={slice_n}", flush=True)
+
+    y_val, val_amounts = prepared.y("val"), prepared.amounts("val")
+    y_test, test_amounts = prepared.y("test"), prepared.amounts("test")
+
+    def build_points(
+        model: Detector, selection: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Thresholds on validation and test metrics at every operating point."""
+        val_scores = model.score(prepared.X("val"))
+        points = threshold_points(
+            y_val, val_scores, val_amounts, cost_model, val_fprs, cost_selection=selection
+        )
+        attach_test_metrics(
+            points,
+            y_test,
+            model.score(prepared.X("test")),
+            test_amounts,
+            cost_model,
+            fpr_points,
+        )
+        return points
+
+    clean_selection = metrics.select_threshold_min_cost(
+        y_val, clean_lgbm.score(prepared.X("val")), val_amounts, cost_model
+    )
+    clean_points = build_points(clean_lgbm, clean_selection)
+    clean_threshold = float(clean_points["cost_optimal"]["threshold"])
 
     payload: dict[str, Any] = existing if existing is not None else {}
     payload.update(
@@ -162,10 +203,16 @@ def main(argv: list[str] | None = None) -> int:
             "cost_model": cost_model.to_dict(),
             "config": {
                 "rounds": rounds,
+                "adversarial_share": adversarial_share,
                 "per_round_evasions": per_round,
                 "one_round_slice_evasions": slice_n,
                 "query_budget": budget,
                 "adaptive_attack_samples": max_test,
+                "operating_points": val_fprs,
+            },
+            "operating_points": {
+                "val_fprs": val_fprs,
+                "threshold_selection": "validation split only (fixed val FPR + min cost)",
             },
             "run_signature": signature,
             "complete": False,
@@ -219,6 +266,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     total_evasions = int(sum(len(e) for e in evasions))
     iterative_share = total_evasions / (clean_frauds + total_evasions)
+    iterative_selection = metrics.select_threshold_min_cost(
+        y_val, current.score(prepared.X("val")), val_amounts, cost_model
+    )
+    iterative_points = build_points(current, iterative_selection)
+    current_threshold = float(iterative_points["cost_optimal"]["threshold"])
     print("adaptive attack vs clean model ...", flush=True)
     clean_attack = _adaptive_attack(
         prepared,
@@ -229,7 +281,9 @@ def main(argv: list[str] | None = None) -> int:
         max_samples=max_test,
         workers=workers,
         seed=seed,
+        operating_points=threshold_map(clean_points),
     )
+    merge_attack_points(clean_points, clean_attack["asr_by_operating_point"])
     print("adaptive attack vs iterative model ...", flush=True)
     iterative_attack = _adaptive_attack(
         prepared,
@@ -240,7 +294,9 @@ def main(argv: list[str] | None = None) -> int:
         max_samples=max_test,
         workers=workers,
         seed=seed,
+        operating_points=threshold_map(iterative_points),
     )
+    merge_attack_points(iterative_points, iterative_attack["asr_by_operating_point"])
 
     # ---------------------------------------------------- single-round slice
     print("re-running the single-round slice ...", flush=True)
@@ -258,6 +314,7 @@ def main(argv: list[str] | None = None) -> int:
         prepared, [slice_features], models_cfg["lgbm"], seed
     )
     slice_threshold, slice_selection = _select_threshold(slice_model, prepared, cost_model)
+    slice_points = build_points(slice_model, slice_selection)
     slice_metrics = _clean_metrics(
         slice_model, prepared, slice_threshold, cost_model, fpr_points
     )
@@ -271,7 +328,9 @@ def main(argv: list[str] | None = None) -> int:
         max_samples=max_test,
         workers=workers,
         seed=seed,
+        operating_points=threshold_map(slice_points),
     )
+    merge_attack_points(slice_points, slice_attack["asr_by_operating_point"])
 
     clean_metrics = _clean_metrics(clean_lgbm, prepared, clean_threshold, cost_model, fpr_points)
 
@@ -290,12 +349,14 @@ def main(argv: list[str] | None = None) -> int:
         clean: dict[str, Any],
         attack: dict[str, Any],
         extra: dict[str, Any],
+        operating_points: dict[str, Any],
     ) -> dict[str, Any]:
         return {
             "name": name,
             "threshold": threshold,
             "threshold_source": threshold_source,
             **extra,
+            "operating_points": operating_points,
             "val": clean["val"],
             "test": clean["test"],
             "cost_breakdown_test": _cost_breakdown(model, prepared, threshold, cost_model),
@@ -316,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                     "cumulative_evasions": total_evasions,
                     "augmented_fraud_share": iterative_share,
                 },
+                iterative_points,
             ),
             "one_round_1000": variant(
                 "lgbm_adversarial_training_slice",
@@ -331,15 +393,17 @@ def main(argv: list[str] | None = None) -> int:
                     "threshold_selection": slice_selection,
                     **slice_fit,
                 },
+                slice_points,
             ),
             "clean": variant(
                 "lgbm_clean",
                 clean_lgbm,
                 clean_threshold,
-                "phase1_frozen_val_min_cost",
+                "val_min_expected_cost",
                 clean_metrics,
                 clean_attack,
                 {},
+                clean_points,
             ),
             "historical_1000_row_slice": (
                 {

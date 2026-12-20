@@ -24,24 +24,50 @@ def _table(headers: list[str], rows: list[list[str]], aligns: list[str] | None =
     return "\n".join([header, divider, *body])
 
 
+def _operating_keys(points: dict[str, Any]) -> list[str]:
+    """Operating-point keys other than ``cost_optimal``, in config order."""
+    return [key for key in points if key != "cost_optimal"]
+
+
+def _point_label(points: dict[str, Any], key: str) -> str:
+    return str(points.get(key, {}).get("label", key))
+
+
+def _operating_note(payload: dict[str, Any], points: dict[str, Any]) -> str:
+    fprs = payload.get("operating_points", {}).get("val_fprs")
+    labels = [
+        _point_label(points, key) for key in _operating_keys(points)
+    ]
+    fpr_text = ", ".join(labels) if labels else (str(fprs) if fprs else "configured")
+    return (
+        f"Operating points: {fpr_text} on the validation split, plus the "
+        "validation cost-optimal threshold. Thresholds are selected on validation "
+        "only; test metrics and ASR are measured at those frozen thresholds."
+    )
+
+
 def render_validity_tables(payload: dict[str, Any]) -> dict[str, str]:
     """Leakage audit, ablations and per-model FPR / decision drivers."""
     base = payload["baseline_lgbm"]
     null = payload["top_feature_nulled_at_inference"]
     null_table = _table(
-        ["Setting", "PR-AUC", "ROC-AUC", "Recall @ 1% FPR"],
+        ["Setting", "Threshold @ 1% val FPR", "PR-AUC", "ROC-AUC",
+         "Test recall @ 1% FPR threshold"],
         [
-            ["Full model", _fmt(base["pr_auc"]), _fmt(base["roc_auc"]),
+            ["Full model", _fmt(base.get("threshold_at_1pct_fpr"), 6),
+             _fmt(base["pr_auc"]), _fmt(base["roc_auc"]),
              _fmt(base["recall_at_1pct_fpr"])],
             [f"Top feature nulled at inference ({null['feature']})",
+             _fmt(null.get("threshold"), 6),
              _fmt(null["pr_auc"]), _fmt(null["roc_auc"]),
              _fmt(null["recall_at_1pct_fpr"])],
         ],
-        ["---", "---:", "---:", "---:"],
+        ["---", "---:", "---:", "---:", "---:"],
     )
     ablation_rows = [
         [
             row["feature"],
+            _fmt(row.get("threshold_at_1pct_fpr"), 6),
             _fmt(row["pr_auc"]),
             _fmt(row["recall_at_1pct_fpr"]),
             _fmt(row["delta_pr_auc_vs_baseline"]),
@@ -50,33 +76,48 @@ def render_validity_tables(payload: dict[str, Any]) -> dict[str, str]:
         for row in payload["top5_retrain_ablations"]
     ]
     ablation_table = _table(
-        ["Feature removed (retrained)", "Test PR-AUC", "Test recall @ 1% FPR",
-         "Delta PR-AUC vs baseline", "Delta recall @ 1% FPR vs baseline"],
+        ["Feature removed (retrained)", "Threshold @ 1% val FPR", "Test PR-AUC",
+         "Test recall @ 1% FPR", "Delta PR-AUC vs baseline",
+         "Delta recall @ 1% FPR vs baseline"],
         ablation_rows,
-        ["---", "---:", "---:", "---:", "---:"],
+        ["---", "---:", "---:", "---:", "---:", "---:"],
     )
     diag_rows = []
     for name, record in payload["model_diagnostics"].items():
         drivers = ", ".join(row["feature"] for row in record["top_drivers"][:5])
         diag_rows.append([
             name,
-            _fmt(record["fpr_at_frozen_threshold"]),
+            _fmt(record.get("fpr_at_threshold", record["fpr_at_frozen_threshold"])),
             _fmt(record["threshold"], 6),
             _fmt(record["test_recall"]),
             _fmt(record["test_precision"]),
             drivers,
         ])
     diag_table = _table(
-        ["Detector", "FPR at frozen threshold", "Threshold", "Test recall",
+        ["Detector", "Test FPR at 1%-FPR threshold", "Threshold", "Test recall",
          "Test precision", "Top 5 decision drivers (PR-AUC drop)"],
         diag_rows,
         ["---", "---:", "---:", "---:", "---:", "---"],
+    )
+    config = payload.get("config", {})
+    samples_note = (
+        f"Sample sizes: train {payload.get('n_train_rows', 0):,} rows"
+        + (
+            f" (max_train_rows={config['max_train_rows']:,})"
+            if config.get("max_train_rows")
+            else ""
+        )
+        + f", test {payload.get('n_test_rows', 0):,} rows. "
+        "Operating point: the recalibrated 1% validation-FPR thresholds from "
+        "`models_store/thresholds.json`; retrained ablations select their own 1% "
+        "validation-FPR threshold.\n\n"
     )
     md = (
         "## Validity audit: leakage and decision drivers\n\n"
         "Feature importance is LightGBM gain on the trained model. Ablations retrain "
         "the same configuration with one top-5 feature removed.\n\n"
-        f"{null_table}\n\n{ablation_table}\n\n{diag_table}\n"
+        + samples_note
+        + f"{null_table}\n\n{ablation_table}\n\n{diag_table}\n"
     )
     return {"validity_audit.md": md}
 
@@ -106,7 +147,8 @@ def render_utility_table(payload: dict[str, Any]) -> dict[str, str]:
         f"(`keep_original_type={utility.get('keep_original_type')}`). "
         f"{payload['samples']:,} test frauds per variant; black-box budgets "
         f"{payload['query_budgets']}. \"Utility-valid\" counts an evasion only when it "
-        "also satisfies the floor.\n\n"
+        "also satisfies the floor. Operating point: the frozen 1% validation-FPR "
+        "thresholds from `models_store/thresholds.json`.\n\n"
         + _table(
             ["Target", "Attack", "Budget", "ASR no constraint",
              "ASR no constraint but utility-valid", "ASR constrained"],
@@ -138,7 +180,8 @@ def render_seed_table(payload: dict[str, Any]) -> dict[str, str]:
         "## Seed sensitivity: mean and 95% CI of every ASR\n\n"
         f"Seeds: {payload['seeds']}; {payload['samples']:,} test frauds; "
         f"black-box budgets {payload['query_budgets']}. The 95% CI is a t-interval "
-        "across seeds.\n\n"
+        "across seeds. Operating point: the frozen 1% validation-FPR thresholds from "
+        "`models_store/thresholds.json`.\n\n"
         + _table(
             ["Target", "Attack", "Budget", "Mean ASR detected", "95% CI",
              "Mean ASR all", "95% CI", "Per-seed ASR detected"],
@@ -151,44 +194,91 @@ def render_seed_table(payload: dict[str, Any]) -> dict[str, str]:
 
 
 def render_fusion_table(payload: dict[str, Any]) -> dict[str, str]:
-    """Clean and attacked performance of the three fusion rules."""
+    """Clean and attacked performance of the fusion rules and clean baseline."""
+    clean = payload["clean"]
+    sample_points = next(iter(clean.values())).get("operating_points", {})
+    op_keys = _operating_keys(sample_points)
+    clean_headers = ["Rule", "Cost-opt threshold", "Test recall (cost-opt)",
+                     "Test FPR (cost-opt)", "Test precision", "Test cost / 1k"]
+    for key in op_keys:
+        label = _point_label(sample_points, key)
+        clean_headers += [f"Threshold @ {label}", f"Recall @ {label}", f"FPR @ {label}"]
     clean_rows = []
-    for rule, record in payload["clean"].items():
+    for rule in ("clean_lgbm", "weighted", "max", "any"):
+        if rule not in clean:
+            continue
+        record = clean[rule]
         test = record["test"]
-        clean_rows.append([
+        row = [
             rule,
             _fmt(record["threshold"], 6),
-            _fmt(test["pr_auc"]),
             _fmt(test["recall"]),
             _fmt(test["realised_fpr"]),
             _fmt(test["precision"]),
             _fmt(test["cost_per_1k"], 2),
-        ])
+        ]
+        points = record.get("operating_points", {})
+        for key in op_keys:
+            point = points.get(key, {})
+            point_test = point.get("test", {})
+            row += [
+                _fmt(point.get("threshold"), 6),
+                _fmt(point_test.get("recall")),
+                _fmt(point_test.get("realised_fpr")),
+            ]
+        clean_rows.append(row)
+    attack_headers = ["Rule", "Attack", "ASR detected (cost-opt)", "ASR all (cost-opt)",
+                      "Detected before (cost-opt)", "Queries / sample"]
+    for key in op_keys:
+        label = _point_label(sample_points, key)
+        attack_headers.append(f"ASR detected @ {label}")
     attack_rows = []
-    for rule, records in payload["under_attack"].items():
-        for attack, point in records.items():
-            attack_rows.append([
+    for rule in ("clean_lgbm", "weighted", "max", "any"):
+        if rule not in clean:
+            continue
+        points = clean[rule].get("operating_points", {})
+        for attack, point in payload["under_attack"].get(rule, {}).items():
+            row = [
                 rule,
                 attack,
                 _fmt_pct(point["asr_detected"]),
                 _fmt_pct(point["asr_all"]),
                 f"{point['detected_before']:,} / {point['n_fraud']:,}",
                 _fmt(point.get("queries_per_sample", 0.0), 1),
-            ])
+            ]
+            by_point = point.get("asr_by_operating_point", {})
+            for key in op_keys:
+                row.append(_fmt_pct(by_point.get(key, {}).get("asr_detected")))
+                if not by_point:
+                    break
+            attack_rows.append(row)
+    config = payload.get("config", {})
+    weights = payload.get("weights", {})
+    weight_text = ", ".join(f"{name}={value:g}" for name, value in weights.items())
+    note = (
+        "Member scores are normalised to percentile ranks against validation "
+        "legitimate scores before weighted or max fusion, so no member dominates by "
+        f"raw scale; weights: {weight_text}. The `any` rule stays an OR of each "
+        "member's frozen threshold; because its output is a 0/1 flag, its fixed-FPR "
+        "thresholds can be degenerate. "
+        f"Sample sizes: {config.get('samples', 0):,} test frauds; query budget "
+        f"{config.get('query_budget', 0)}; workers {config.get('workers', 0)}. "
+        + _operating_note(payload, sample_points)
+        + "\n\n"
+    )
     md = (
         "## Ensemble fusion rules\n\n"
+        + note
         + _table(
-            ["Rule", "Threshold", "Test PR-AUC", "Test recall", "Test FPR",
-             "Test precision", "Test cost / 1k"],
+            clean_headers,
             clean_rows,
-            ["---", "---:", "---:", "---:", "---:", "---:", "---:"],
+            ["---"] + ["---:"] * (len(clean_headers) - 1),
         )
         + "\n\n"
         + _table(
-            ["Rule", "Attack", "ASR detected", "ASR all", "Detected before",
-             "Queries / sample"],
+            attack_headers,
             attack_rows,
-            ["---", "---", "---:", "---:", "---:", "---:"],
+            ["---"] + ["---:"] * (len(attack_headers) - 1),
         )
         + "\n"
     )
@@ -241,7 +331,12 @@ def render_monitor_table(payload: dict[str, Any]) -> dict[str, str]:
             f"{config.get('legit_replay_queries', 0):,} queries; unmonitored HopSkipJump uses "
             f"{config.get('samples', 0):,} frauds, monitored uses "
             f"{config.get('monitored_samples', 0):,}, spreading uses "
-            f"{config.get('spreading_samples', 0):,}.\n\n"
+            f"{config.get('spreading_samples', 0):,}. Operating point: the frozen 1% "
+            "validation-FPR threshold from `models_store/thresholds.json`.\n\n"
+            "Easy-case caveat: PaySim accounts rarely repeat queries, so this "
+            "legitimate-traffic replay is an easy case for the monitor. Most "
+            "legitimate accounts produce few near-duplicate windows; real repeated-query "
+            "traffic would give a higher false-positive rate.\n\n"
         )
     if "adaptive_spreading" in hsj:
         spread = hsj["adaptive_spreading"]
@@ -285,8 +380,17 @@ def render_monitor_table(payload: dict[str, Any]) -> dict[str, str]:
 
 def render_iterative_table(payload: dict[str, Any]) -> dict[str, str]:
     """Iterative adversarial training vs clean and the 1k-row slice."""
+    config = payload.get("config", {})
+    sample_points = payload.get("clean", {}).get("operating_points", {})
+    op_keys = _operating_keys(sample_points)
+    headers = ["Model", "Cost-opt threshold", "Test recall (cost-opt)",
+               "Test FPR (cost-opt)", "Test precision", "Test cost / 1k", "FP / FN",
+               "Review cost", "Missed-amount cost (capped)", "ASR detected (cost-opt)"]
+    for key in op_keys:
+        label = _point_label(sample_points, key)
+        headers += [f"Recall @ {label}", f"ASR @ {label}"]
     rows = []
-    rounds = payload.get("config", {}).get("rounds")
+    rounds = config.get("rounds")
     slice_label = payload.get("one_round_1000", {}).get("label", "Single-round slice")
     iter_label = f"Iterative ({rounds} rounds)" if rounds else "Iterative"
     for key, label in (("clean", "Clean LightGBM"),
@@ -296,7 +400,7 @@ def render_iterative_table(payload: dict[str, Any]) -> dict[str, str]:
         test = record["test"]
         attack = record["attack"]
         breakdown = record["cost_breakdown_test"]
-        rows.append([
+        row = [
             label,
             _fmt(record["threshold"], 6),
             _fmt(test["recall"]),
@@ -307,7 +411,15 @@ def render_iterative_table(payload: dict[str, Any]) -> dict[str, str]:
             _fmt(breakdown["review_cost"], 2),
             _fmt(breakdown["missed_amount_sum_capped"], 2),
             _fmt_pct(attack["asr_detected"]),
-        ])
+        ]
+        points = record.get("operating_points", {})
+        for op_key in op_keys:
+            point = points.get(op_key, {})
+            row += [
+                _fmt(point.get("test", {}).get("recall")),
+                _fmt_pct(point.get("attack", {}).get("asr_detected")),
+            ]
+        rows.append(row)
     round_rows = [
         [str(r["round"]), f"{r['cumulative_evasions']:,}", f"{r['augmented_fit_rows']:,}",
          f"{r['augmented_fit_frauds']:,}", _fmt(r["threshold"], 6),
@@ -327,15 +439,24 @@ def render_iterative_table(payload: dict[str, Any]) -> dict[str, str]:
             f"{_fmt_pct(hist['before_asr_detected'])} -> "
             f"{_fmt_pct(hist['after_asr_detected'])}.\n"
         )
+    share = config.get("adversarial_share")
+    note = (
+        f"Sample sizes: {config.get('adaptive_attack_samples') or 0:,} test frauds; "
+        f"query budget {config.get('query_budget', 0)}; rounds {rounds}; adversarial "
+        f"share {share:g} of clean training frauds per round "
+        f"({config.get('per_round_evasions', 0):,} evasions per round, cumulative "
+        "across rounds). The clean baseline uses the "
+        "same attack setup, sample size and data as the variants. "
+        + _operating_note(payload, sample_points)
+        + "\n\n"
+    )
     md = (
         "## Iterative adversarial training\n\n"
+        + note
         + _table(
-            ["Model", "Threshold", "Test recall", "Test FPR", "Test precision",
-             "Test cost / 1k", "FP / FN", "Review cost", "Missed-amount cost (capped)",
-             "ASR detected"],
+            headers,
             rows,
-            ["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:",
-             "---:", "---:"],
+            ["---"] + ["---:"] * (len(headers) - 1),
         )
         + "\n\n"
         + _table(
@@ -357,11 +478,19 @@ def render_hardening_table(payload: dict[str, Any]) -> dict[str, str]:
          _fmt(row["median_abs_score_change"]), _fmt(row["legit_median"])]
         for row in payload["feature_ranking"][:10]
     ]
+    sample_points = payload.get("clean", {}).get("operating_points", {})
+    op_keys = _operating_keys(sample_points)
+    headers = ["Variant", "Cost-opt threshold", "Test recall (cost-opt)",
+               "Test FPR (cost-opt)", "Test precision", "Test cost / 1k",
+               "Adaptive ASR (cost-opt)"]
+    for key in op_keys:
+        label = _point_label(sample_points, key)
+        headers += [f"Recall @ {label}", f"ASR @ {label}"]
     variant_rows = []
     for label, record in [("clean", payload["clean"]), *payload["hardened"].items()]:
         test = record["test"]
         attack = record["attack"]
-        variant_rows.append([
+        row = [
             label,
             _fmt(record["threshold"], 6),
             _fmt(test["recall"]),
@@ -369,9 +498,27 @@ def render_hardening_table(payload: dict[str, Any]) -> dict[str, str]:
             _fmt(test["precision"]),
             _fmt(test["cost_per_1k"], 2),
             _fmt_pct(attack["asr_detected"]),
-        ])
+        ]
+        points = record.get("operating_points", {})
+        for op_key in op_keys:
+            point = points.get(op_key, {})
+            row += [
+                _fmt(point.get("test", {}).get("recall")),
+                _fmt_pct(point.get("attack", {}).get("asr_detected")),
+            ]
+        variant_rows.append(row)
+    config = payload.get("config", {})
+    note = (
+        f"Sample sizes: {config.get('samples', 0):,} test frauds; query budget "
+        f"{config.get('query_budget', 0)}; workers {config.get('workers', 0)}. The "
+        "clean baseline uses the same attack setup, sample size and data as the "
+        "hardened variants. "
+        + _operating_note(payload, sample_points)
+        + "\n\n"
+    )
     md = (
         "## Feature hardening\n\n"
+        + note
         + _table(
             ["Mutable feature", "Mean |score change|", "Median |score change|",
              "Legitimate median"],
@@ -380,10 +527,9 @@ def render_hardening_table(payload: dict[str, Any]) -> dict[str, str]:
         )
         + "\n\n"
         + _table(
-            ["Variant", "Threshold", "Test recall", "Test FPR", "Test precision",
-             "Test cost / 1k", "Adaptive ASR detected"],
+            headers,
             variant_rows,
-            ["---", "---:", "---:", "---:", "---:", "---:", "---:"],
+            ["---"] + ["---:"] * (len(headers) - 1),
         )
         + "\n"
     )
@@ -392,37 +538,69 @@ def render_hardening_table(payload: dict[str, Any]) -> dict[str, str]:
 
 def render_poisoning_table(payload: dict[str, Any]) -> dict[str, str]:
     """Label-flip and backdoor poisoning before/after outlier filtering."""
+    scenarios = payload["scenarios"]
+    sample_points = {}
+    for record in scenarios.values():
+        sample_points = record["clean"].get("operating_points", {})
+        if sample_points:
+            break
+    op_keys = _operating_keys(sample_points)
+    headers = ["Scenario", "Model", "Cost-opt threshold", "Test recall (cost-opt)",
+               "Test FPR (cost-opt)", "Test cost / 1k", "ASR (cost-opt)",
+               "Backdoor bypass (all)"]
+    for key in op_keys:
+        label = _point_label(sample_points, key)
+        headers += [f"Recall @ {label}", f"ASR @ {label}"]
     rows = []
-    for label, record in payload["scenarios"].items():
-        clean = record["clean"]["test"]
-        attack = record["attack"]
-        backdoor = record["backdoor"]
+    for label, record in scenarios.items():
         defended = record["defence_outlier_filter"]
-        d_test = defended["test"]
-        rows.append([
-            label,
-            _fmt(clean["recall"]),
-            _fmt(clean["precision"]),
-            _fmt(clean["realised_fpr"]),
-            _fmt(clean["cost_per_1k"], 2),
-            _fmt_pct(attack["asr_detected"]),
-            _fmt_pct(backdoor["backdoor_bypass_rate_all"]),
-            f"{defended['removed']['removed_total']:,}",
-            _fmt(d_test["recall"]),
-            _fmt(d_test["cost_per_1k"], 2),
-            _fmt_pct(defended["attack"]["asr_detected"]),
-            _fmt_pct(defended["backdoor"]["backdoor_bypass_rate_all"]),
-        ])
+        variants = (
+            ("poisoned model", record["clean"], record["attack"], record["backdoor"]),
+            (
+                f"outlier filter (-{defended['removed']['removed_total']:,} rows)",
+                defended,
+                defended["attack"],
+                defended["backdoor"],
+            ),
+        )
+        for model_label, model_record, attack, backdoor in variants:
+            test = model_record["test"]
+            row = [
+                label,
+                model_label,
+                _fmt(model_record["threshold"], 6),
+                _fmt(test["recall"]),
+                _fmt(test["realised_fpr"]),
+                _fmt(test["cost_per_1k"], 2),
+                _fmt_pct(attack["asr_detected"]),
+                _fmt_pct(backdoor["backdoor_bypass_rate_all"]),
+            ]
+            points = model_record.get("operating_points", {})
+            for op_key in op_keys:
+                point = points.get(op_key, {})
+                row += [
+                    _fmt(point.get("test", {}).get("recall")),
+                    _fmt_pct(point.get("attack", {}).get("asr_detected")),
+                ]
+            rows.append(row)
+    config = payload.get("config", {})
+    note = (
+        f"Training subsample: {payload.get('poisoning_subsample_rows', 0):,} rows "
+        "with all training frauds kept; the no-poison baseline is fitted on the same "
+        "subsample. "
+        f"Sample sizes: {config.get('samples', 0):,} test frauds; query budget "
+        f"{config.get('query_budget', 0)}. "
+        + _operating_note(payload, sample_points)
+        + "\n\n"
+    )
     md = (
         "## Poisoning (label-flip and backdoor)\n\n"
         f"Trigger: {payload['trigger']}. Defence: {payload['defence_filter']['rule']}.\n\n"
+        + note
         + _table(
-            ["Scenario", "Clean recall", "Clean precision", "Clean FPR", "Clean cost / 1k",
-             "Adaptive ASR", "Backdoor bypass (all)", "Rows removed", "Filtered recall",
-             "Filtered cost / 1k", "Filtered ASR", "Filtered backdoor bypass"],
+            headers,
             rows,
-            ["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:",
-             "---:", "---:", "---:", "---:"],
+            ["---", "---"] + ["---:"] * (len(headers) - 2),
         )
         + "\n"
     )

@@ -26,6 +26,14 @@ from ghostwire.config import load_config
 from ghostwire.data.prepare import PreparedData
 from ghostwire.defences.feature_hardening import HardenedLGBMDetector, legit_cap_bounds
 from ghostwire.eval import metrics
+from ghostwire.eval.operating import (
+    asr_points,
+    attach_test_metrics,
+    configured_fprs,
+    merge_attack_points,
+    threshold_map,
+    threshold_points,
+)
 from ghostwire.experiment import load_prepared, output_paths
 from ghostwire.features.registry import FEATURE_ORDER
 from ghostwire.models.base import Detector, ThresholdBundle
@@ -97,6 +105,7 @@ def _adaptive_asr(
     samples: int | None,
     budget: int,
     workers: int,
+    operating_points: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     context = build_context(
         prepared,
@@ -118,7 +127,7 @@ def _adaptive_asr(
     scores = score_coordinates(context, crafted)["lgbm"]
     detected = context.detected_before["lgbm"]
     denom = int(detected.sum())
-    return {
+    result = {
         "query_budget": budget,
         "n_fraud": context.n_fraud,
         "detected_before": denom,
@@ -130,6 +139,18 @@ def _adaptive_asr(
             context.originals, context.space.decode(crafted), context.threat_model
         ),
     }
+    if operating_points:
+        stored = prepared.features.loc[
+            context.txn_ids, list(FEATURE_ORDER)
+        ].to_numpy(dtype=np.float32)
+        before_scores = model.score(stored)
+        point_records = {
+            key: {"threshold": float(value)} for key, value in operating_points.items()
+        }
+        result["asr_by_operating_point"] = asr_points(
+            before_scores, scores, point_records
+        )
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,8 +175,16 @@ def main(argv: list[str] | None = None) -> int:
     samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
     budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
     workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    val_fprs = configured_fprs(run_cfg)
     title = "feature_hardening"
-    signature = make_signature(title, samples=samples, budget=budget, seed=seed)
+    signature = make_signature(
+        title,
+        samples=samples,
+        budget=budget,
+        seed=seed,
+        operating_points=val_fprs,
+        version=2,
+    )
 
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
     out_path = results_dir / "feature_hardening_results.json"
@@ -173,6 +202,27 @@ def main(argv: list[str] | None = None) -> int:
     cost_model = _cost_model(eval_cfg)
     fpr_points = [float(v) for v in eval_cfg["metrics"]["fpr_points"]]
 
+    y_val, val_amounts = prepared.y("val"), prepared.amounts("val")
+    y_test, test_amounts = prepared.y("test"), prepared.amounts("test")
+
+    def build_points(
+        model: Detector, selection: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Select operating thresholds on validation and score test at each."""
+        val_scores = model.score(prepared.X("val"))
+        points = threshold_points(
+            y_val, val_scores, val_amounts, cost_model, val_fprs, cost_selection=selection
+        )
+        attach_test_metrics(
+            points,
+            y_test,
+            model.score(prepared.X("test")),
+            test_amounts,
+            cost_model,
+            fpr_points,
+        )
+        return points
+
     X_train, y_train = prepared.X("train"), prepared.y("train")
     legit_train = X_train[y_train == 0]
     stride = max(len(legit_train) // 500_000, 1)
@@ -187,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
             "dataset": data_cfg["dataset"]["name"],
             "seed": seed,
             "attack": {"samples": samples, "query_budget": budget, "workers": workers},
+            "operating_points": {
+                "val_fprs": val_fprs,
+                "threshold_selection": "validation split only (fixed val FPR + min cost)",
+            },
+            "config": {
+                "samples": samples,
+                "query_budget": budget,
+                "workers": workers,
+                "operating_points": val_fprs,
+            },
             "run_signature": signature,
             "complete": False,
         }
@@ -222,17 +282,20 @@ def main(argv: list[str] | None = None) -> int:
             cost_model,
         )
         threshold = float(selection["threshold"])
+        points = build_points(model, selection)
         clean = _clean_metrics(model, prepared, threshold, cost_model, fpr_points)
         print(f"attacking {label} adaptively ...", flush=True)
         attack = _adaptive_asr(
             prepared, model, threshold, threat_cfg, seed=seed, samples=attack_samples,
-            budget=budget, workers=workers,
+            budget=budget, workers=workers, operating_points=threshold_map(points),
         )
+        merge_attack_points(points, attack["asr_by_operating_point"])
         variants[label] = {
             "drop_features": list(drop),
             "cap_bounds": {k: list(v) for k, v in caps.items()},
             "threshold": threshold,
             "threshold_selection": selection,
+            "operating_points": points,
             "val": clean["val"],
             "test": clean["test"],
             "attack": attack,
@@ -243,6 +306,11 @@ def main(argv: list[str] | None = None) -> int:
               f"ASR={attack['asr_detected']:.4f}", flush=True)
 
     if "clean" not in payload or args.force:
+        clean_selection = metrics.select_threshold_min_cost(
+            y_val, clean_lgbm.score(prepared.X("val")), val_amounts, cost_model
+        )
+        clean_threshold = float(clean_selection["threshold"])
+        clean_points = build_points(clean_lgbm, clean_selection)
         clean_metrics = _clean_metrics(
             clean_lgbm, prepared, clean_threshold, cost_model, fpr_points
         )
@@ -250,9 +318,13 @@ def main(argv: list[str] | None = None) -> int:
         clean_attack = _adaptive_asr(
             prepared, clean_lgbm, clean_threshold, threat_cfg, seed=seed,
             samples=attack_samples, budget=budget, workers=workers,
+            operating_points=threshold_map(clean_points),
         )
+        merge_attack_points(clean_points, clean_attack["asr_by_operating_point"])
         payload["clean"] = {
             "threshold": clean_threshold,
+            "threshold_selection": clean_selection,
+            "operating_points": clean_points,
             "val": clean_metrics["val"],
             "test": clean_metrics["test"],
             "attack": clean_attack,

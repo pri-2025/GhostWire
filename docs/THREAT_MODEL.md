@@ -85,6 +85,36 @@ everywhere. The black-box path re-queries the history store at the perturbed ste
 and therefore *does* see them change. This slightly favours the white-box attacker
 on those two features; it is documented here rather than papered over.
 
+## Constrained FGSM vs PGD on LightGBM (phase 2 finding)
+
+Under the fraud-utility constraint, FGSM and PGD are both optimised against the
+white-box surrogate (the MLP) and then transferred to the tree models. On the MLP
+itself the two attacks agree closely. On LightGBM, FGSM's single step transfers at a
+much higher rate than PGD's multi-step result.
+
+The repair and projection steps were checked and are not the cause. Both attacks
+project onto the L-infinity ball around the feasible origin intersected with
+`[0, 1]^5`. Decoding then repairs the record with the same coupling clamp in the
+NumPy and PyTorch paths (`amount <= oldbalanceOrg`), the torch/NumPy decode agreement
+is covered by `tests/test_constraints.py`, and every crafted record has zero
+constraint violations.
+
+The gap is a surrogate-transfer effect on the tree model:
+
+* FGSM takes one sign-gradient step. At the origin the MLP gradient with respect to
+  the claimed originator balance is zero, so FGSM lowers `amount` and shifts `step`
+  but leaves `oldbalanceOrg` at its original value.
+* PGD takes repeated steps. After the first step the gradient at `oldbalanceOrg`
+  becomes non-zero, so PGD lowers it until the repair clamp sets
+  `oldbalanceOrg = amount` (and `newbalanceOrig = 0`). This further lowers the MLP
+  loss, but it also moves `amount_to_orig_balance` to 1, a full-drain pattern that
+  the LightGBM detector treats as strongly fraudulent.
+
+So PGD is the stronger optimiser for the white-box surrogate, while FGSM's smaller
+perturbation transfers better to the tree. The LightGBM numbers for these white-box
+attacks measure transfer, not attack strength against LightGBM; both models' numbers
+are reported side by side in the fraud-utility table.
+
 ## Fraud-utility constraint (phase 2)
 
 The `fraud_utility` block in `configs/threat_model.yaml` restricts the attack space:

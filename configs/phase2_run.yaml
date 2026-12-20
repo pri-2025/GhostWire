@@ -32,8 +32,19 @@ query_monitor:
 
 iterative_training:
   rounds: 3
-  evasions_per_round: 25
+  # Adversarial training rows added per round as a share of clean training frauds.
+  adversarial_share: 0.05
   one_round_slice_evasions: 1000
+
+# Operating points used by the fusion, iterative training, feature hardening and
+# poisoning comparisons. Thresholds are selected on the validation split: fixed
+# legitimate validation FPR targets, plus the validation cost-optimal threshold.
+operating_points:
+  val_fprs: [0.01, 0.002]
+
+# Validity audit retraining cap (0 = all training rows).
+validity:
+  max_train_rows: 0
 
 # Fast overrides for `make phase2-smoke`: 5 samples, budget 5, 1 seed, 20k rows.
 smoke:
@@ -49,5 +60,7 @@ smoke:
     spreading_samples: 5
   iterative_training:
     rounds: 1
-    evasions_per_round: 2
+    adversarial_share: 0.002
     one_round_slice_evasions: 2
+  validity:
+    max_train_rows: 20000

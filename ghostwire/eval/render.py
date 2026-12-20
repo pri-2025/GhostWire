@@ -145,7 +145,10 @@ def render_defence_table(payload: dict[str, Any]) -> str:
         f"## Phase 2 slice: adversarial training of LightGBM\n\n"
         f"Adaptive attack: `{attack['name']}`, query budget {attack['query_budget']}, "
         f"{attack['n_test_frauds']:,} test frauds. Adversarial training examples: "
-        f"{payload['adversarial_training']['n_frauds_crafted']:,} training frauds.\n\n"
+        f"{payload['adversarial_training']['n_frauds_crafted']:,} training frauds. "
+        "Operating points: the clean baseline uses the frozen 1% validation-FPR "
+        "threshold from `models_store/thresholds.json`; the adversarially trained "
+        "model uses a validation min-expected-cost threshold.\n\n"
     )
     return header + "\n".join(rows) + "\n"
 
