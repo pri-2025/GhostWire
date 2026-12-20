@@ -22,6 +22,14 @@ seeds:
 # Training rows kept for the poisoning experiments (fraud rows are always kept).
 poisoning_subsample_rows: 500000
 
+# Query-probing monitor stage. Legit replay samples whole per-account histories
+# until this many queries (rows) are reached. Monitored and spreading
+# HopSkipJump runs cap their sample count at these values.
+query_monitor:
+  legit_replay_queries: 100000
+  monitored_samples: 100
+  spreading_samples: 100
+
 iterative_training:
   rounds: 3
   evasions_per_round: 25
@@ -35,6 +43,10 @@ smoke:
     seed_sensitivity: [1337]
     default: 1337
   poisoning_subsample_rows: 20000
+  query_monitor:
+    legit_replay_queries: 2000
+    monitored_samples: 5
+    spreading_samples: 5
   iterative_training:
     rounds: 1
     evasions_per_round: 2

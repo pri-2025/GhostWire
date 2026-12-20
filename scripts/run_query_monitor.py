@@ -71,6 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     samples = int(args.samples if args.samples is not None else run_cfg["n_fraud_samples"])
     budget = int(args.budget if args.budget is not None else run_cfg["hsj_budget"])
     workers = int(args.workers if args.workers is not None else run_cfg.get("workers", 1))
+    qm_cfg = run_cfg.get("query_monitor", {}) or {}
+    legit_replay_queries = int(qm_cfg.get("legit_replay_queries", 100_000))
+    monitored_samples = min(samples, int(qm_cfg.get("monitored_samples", 100)))
+    spreading_samples = min(samples, int(qm_cfg.get("spreading_samples", 100)))
     mon_cfg = QueryMonitorConfig.from_config(defence_cfg["query_monitor"])
     title = "query_monitor"
     monitor_meta = {
@@ -80,7 +84,14 @@ def main(argv: list[str] | None = None) -> int:
         "action": mon_cfg.action,
     }
     signature = make_signature(
-        title, samples=samples, budget=budget, monitor=monitor_meta, seed=seed
+        title,
+        samples=samples,
+        budget=budget,
+        monitor=monitor_meta,
+        seed=seed,
+        legit_replay_queries=legit_replay_queries,
+        monitored_samples=monitored_samples,
+        spreading_samples=spreading_samples,
     )
 
     results_dir, models_dir = output_paths(data_cfg, synthetic=False)
@@ -109,6 +120,9 @@ def main(argv: list[str] | None = None) -> int:
                 "samples": samples,
                 "query_budget": budget,
                 "workers": workers,
+                "legit_replay_queries": legit_replay_queries,
+                "monitored_samples": monitored_samples,
+                "spreading_samples": spreading_samples,
                 "monitor": dict(defence_cfg["query_monitor"]),
             },
             "monitor": monitor_meta,
@@ -130,6 +144,29 @@ def main(argv: list[str] | None = None) -> int:
         origins = prepared.raw_split("test")["nameOrig"].astype(str).to_numpy()
         legit_monitor = QueryMonitor(mon_cfg, scaler)
         legit_rows = np.flatnonzero(y_test == 0)
+        total_legit_rows = int(len(legit_rows))
+        # Sample whole per-account histories (deterministic order) until the
+        # configured number of queries is reached, so identity state stays intact.
+        if legit_replay_queries < total_legit_rows:
+            pre_order = np.argsort(origins[legit_rows], kind="stable")
+            pre_rows = legit_rows[pre_order]
+            pre_origins = origins[pre_rows]
+            pre_starts = np.flatnonzero(
+                np.r_[True, pre_origins[1:] != pre_origins[:-1]]
+            )
+            pre_ends = np.r_[pre_starts[1:], len(pre_origins)]
+            rng = np.random.default_rng(seed)
+            chosen: list[int] = []
+            total = 0
+            for idx in rng.permutation(len(pre_starts)):
+                chosen.append(int(idx))
+                total += int(pre_ends[idx] - pre_starts[idx])
+                if total >= legit_replay_queries:
+                    break
+            chosen.sort()
+            legit_rows = np.concatenate(
+                [pre_rows[pre_starts[i]:pre_ends[i]] for i in chosen]
+            )
         # Observe each identity's rows in their original order in one batch call;
         # identity state is independent, so this equals one query at a time.
         order = np.argsort(origins[legit_rows], kind="stable")
@@ -145,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
                 legit_monitor.observe_batch(str(sorted_origins[start]), X_test[rows])
         legit_summary = legit_monitor.summary()
         legit_summary["replayed_rows"] = int(len(legit_rows))
+        legit_summary["legit_rows_total"] = total_legit_rows
+        legit_summary["replay_target_queries"] = legit_replay_queries
         legit_summary["row_flag_rate"] = (
             legit_summary["blocked_queries"] / max(legit_summary["queries"], 1)
         )
@@ -153,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  legit identity flag rate={legit_summary['identity_flag_rate']:.4f}",
             flush=True,
+        )
+
+    def _capped_context(cap: int) -> Any:
+        return build_context(
+            prepared, detectors, thresholds, threat_cfg, seed=seed, max_samples=cap
         )
 
     if not all(key in hsj_payload for key in ("unmonitored", "monitored", "adaptive_spreading")):
@@ -181,7 +225,13 @@ def main(argv: list[str] | None = None) -> int:
             write_result(out_path, payload)
 
         if "monitored" not in hsj_payload or args.force:
-            print("monitored HopSkipJump (one account per transaction) ...", flush=True)
+            if monitored_samples != context.n_fraud:
+                context = _capped_context(monitored_samples)
+            print(
+                f"monitored HopSkipJump (one account per transaction, "
+                f"samples={context.n_fraud}) ...",
+                flush=True,
+            )
             monitor = QueryMonitor(mon_cfg, scaler)
             flagged_rows: set[int] = set()
             row_lock = threading.Lock()
@@ -223,7 +273,13 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if "adaptive_spreading" not in hsj_payload or args.force:
-            print("adaptive attacker spreading queries across ephemeral accounts ...", flush=True)
+            if spreading_samples != context.n_fraud:
+                context = _capped_context(spreading_samples)
+            print(
+                f"adaptive attacker spreading queries across ephemeral accounts "
+                f"(samples={context.n_fraud}) ...",
+                flush=True,
+            )
             spread_monitor = QueryMonitor(mon_cfg, scaler)
             quota = max(int(mon_cfg.min_near_duplicates), 1)
             counters: dict[int, int] = {}

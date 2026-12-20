@@ -24,6 +24,11 @@ from ghostwire.attacks.space import N_DIMS, AttackSpace
 N_CLASSES = 2
 
 
+class QueryCapError(Exception):
+    """Raised when one row uses more oracle queries than the safety cap."""
+
+
+
 @dataclass
 class QueryLog:
     """Counts detector calls made by the attack."""
@@ -48,6 +53,7 @@ def build_oracle(
     *,
     row: int = 0,
     query_hook: Callable[[int, np.ndarray], np.ndarray] | None = None,
+    max_queries: int | None = None,
 ) -> Any:
     """ART ``BlackBoxClassifier`` whose ``predict_fn`` decodes, repairs and scores.
 
@@ -58,8 +64,15 @@ def build_oracle(
     """
     from art.estimators.classification import BlackBoxClassifier
 
+    row_queries = [0]
+
     def predict_fn(x: np.ndarray) -> np.ndarray:
         x = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        row_queries[0] += int(x.shape[0])
+        if max_queries is not None and row_queries[0] > max_queries:
+            # Stop the ART loop: a blocked or constant oracle gives no step and
+            # would otherwise spin forever in its epsilon search.
+            raise QueryCapError
         records = space.decode_for_row(x, row)
         features = extractor(records)
         scores = np.asarray(scorer(features), dtype=np.float64)
@@ -106,9 +119,21 @@ def hopskipjump(
     init_eval = max(2, min(query_budget // 4, 20))
     x = np.asarray(u_origin, dtype=np.float32)
 
+    # Hard cap per row so a constant oracle (e.g. a blocking monitor) terminates.
+    row_cap = max(int(query_budget) * 8, 64)
+    capped_rows: list[int] = []
+    capped_lock = threading.Lock()
+
     def run_row(row: int) -> np.ndarray:
         classifier = build_oracle(
-            space, extractor, scorer, threshold, log, row=row, query_hook=query_hook
+            space,
+            extractor,
+            scorer,
+            threshold,
+            log,
+            row=row,
+            query_hook=query_hook,
+            max_queries=row_cap,
         )
         attack = HopSkipJump(
             classifier=classifier,
@@ -122,7 +147,12 @@ def hopskipjump(
             init_size=min(max(init_eval, 4), query_budget),
         )
         y = np.ones(1, dtype=np.int64)  # original class: fraud
-        crafted = attack.generate(x=x[row : row + 1], y=y)
+        try:
+            crafted = attack.generate(x=x[row : row + 1], y=y)
+        except QueryCapError:
+            with capped_lock:
+                capped_rows.append(row)
+            return x[row].astype(np.float64)
         return np.asarray(crafted, dtype=np.float64)[0]
 
     n_samples = x.shape[0]
@@ -138,5 +168,7 @@ def hopskipjump(
         "queries_per_sample": log.queries / max(x.shape[0], 1),
         "predict_batches": log.batches,
         "workers": int(workers),
+        "query_cap_per_row": row_cap,
+        "capped_rows": len(capped_rows),
     }
     return adversarial, diagnostics

@@ -199,42 +199,87 @@ def render_monitor_table(payload: dict[str, Any]) -> dict[str, str]:
     """Query-probing monitor: FPR, detection, ASR and spreading cost."""
     legit = payload["legit_replay"]
     hsj = payload["hopskipjump"]
+    legit_rows = legit.get("replayed_rows", legit.get("queries"))
+    legit_total = legit.get("legit_rows_total")
+    legit_label = f"{legit_rows:,} rows"
+    if legit_total is not None and legit_rows != legit_total:
+        legit_label += f" of {legit_total:,}"
     rows = [
-        ["Legitimate replay (test)", "-", "-",
+        ["Legitimate replay (test)", legit_label, "-", "-",
          _fmt_pct(legit["identity_flag_rate"]), _fmt_pct(legit["row_flag_rate"]),
          f"{legit['blocked_queries']:,} / {legit['queries']:,}"],
     ]
     for label, key in (("Unmonitored", "unmonitored"),
                        ("Monitored (one account)", "monitored"),
                        ("Monitoring + spreading", "adaptive_spreading")):
-        record = hsj[key]
-        rows.append([
-            f"HopSkipJump {label}",
-            _fmt_pct(record["asr_detected"]),
-            _fmt(record.get("detection_rate_runs", float("nan"))),
-            "-",
-            "-",
-            f"{record.get('blocked_queries', 0):,}",
-        ])
-    spread = hsj["adaptive_spreading"]
-    md = (
-        "## Query-probing detector\n\n"
-        f"Window {payload['monitor']['window']} queries, near-duplicate L2 distance "
-        f"< {payload['monitor']['duplicate_distance']} in standardised feature space, "
-        f"flag at >= {payload['monitor']['min_near_duplicates']} close earlier queries, "
-        f"action `{payload['monitor']['action']}`.\n\n"
-        + _table(
-            ["Setting", "ASR detected", "Run detection rate", "Identity flag rate",
-             "Row flag rate", "Blocked queries"],
-            rows,
-            ["---", "---:", "---:", "---:", "---:", "---:"],
+        if key in hsj:
+            record = hsj[key]
+            rows.append([
+                f"HopSkipJump {label}",
+                f"{record['n_fraud']:,}" if "n_fraud" in record else "-",
+                _fmt_pct(record["asr_detected"]),
+                _fmt(record.get("detection_rate_runs", float("nan"))),
+                "-",
+                "-",
+                f"{record.get('blocked_queries', 0):,}",
+            ])
+        else:
+            rows.append([
+                f"HopSkipJump {label}",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+                "-",
+            ])
+    config = payload.get("config", {})
+    sizes_note = ""
+    if config:
+        sizes_note = (
+            f"Sample sizes: legitimate replay subsamples whole account histories up to "
+            f"{config.get('legit_replay_queries', 0):,} queries; unmonitored HopSkipJump uses "
+            f"{config.get('samples', 0):,} frauds, monitored uses "
+            f"{config.get('monitored_samples', 0):,}, spreading uses "
+            f"{config.get('spreading_samples', 0):,}.\n\n"
         )
-        + "\n\nSpreading attacker cost: "
-        + f"{_fmt(spread['identities_per_sample_mean'], 2)} identities per transaction "
-        + f"({_fmt(spread['identities_per_evasion_mean'], 2)} per evasion, "
-        + f"{_fmt(spread['identities_per_1000_frauds'], 1)} per 1,000 frauds; "
-        + f"quota {spread['quota_queries_per_identity']} queries per identity).\n"
-    )
+    if "adaptive_spreading" in hsj:
+        spread = hsj["adaptive_spreading"]
+        md = (
+            "## Query-probing detector\n\n"
+            f"Window {payload['monitor']['window']} queries, near-duplicate L2 distance "
+            f"< {payload['monitor']['duplicate_distance']} in standardised feature space, "
+            f"flag at >= {payload['monitor']['min_near_duplicates']} close earlier queries, "
+            f"action `{payload['monitor']['action']}`.\n\n"
+            + sizes_note
+            + _table(
+                ["Setting", "Samples", "ASR detected", "Run detection rate", "Identity flag rate",
+                 "Row flag rate", "Blocked queries"],
+                rows,
+                ["---", "---:", "---:", "---:", "---:", "---:", "---"],
+            )
+            + "\n\nSpreading attacker cost: "
+            + f"{_fmt(spread['identities_per_sample_mean'], 2)} identities per transaction "
+            + f"({_fmt(spread['identities_per_evasion_mean'], 2)} per evasion, "
+            + f"{_fmt(spread['identities_per_1000_frauds'], 1)} per 1,000 frauds; "
+            + f"quota {spread['quota_queries_per_identity']} queries per identity).\n"
+        )
+    else:
+        md = (
+            "## Query-probing detector\n\n"
+            f"Window {payload['monitor']['window']} queries, near-duplicate L2 distance "
+            f"< {payload['monitor']['duplicate_distance']} in standardised feature space, "
+            f"flag at >= {payload['monitor']['min_near_duplicates']} close earlier queries, "
+            f"action `{payload['monitor']['action']}`.\n\n"
+            + sizes_note
+            + _table(
+                ["Setting", "Samples", "ASR detected", "Run detection rate", "Identity flag rate",
+                 "Row flag rate", "Blocked queries"],
+                rows,
+                ["---", "---:", "---:", "---:", "---:", "---:", "---"],
+            )
+            + "\n\n(Query monitor data incomplete - run with --force to recompute)"
+        )
     return {"query_monitor.md": md}
 
 
