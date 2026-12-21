@@ -1,9 +1,11 @@
 """Weighted ensemble over classifiers and anomaly detectors.
 
-Member scores live on different scales, so each is standardised against
-*legitimate* calibration rows before combination. The weights come from
-``configs/models.yaml``; the per-member centre/scale and the resulting threshold
-are frozen on validation data and written into the artifact.
+Member scores live on different scales, so each score is mapped to its
+percentile rank among *legitimate* calibration rows before combination. This
+puts every member on a comparable 0-1 scale, so a member with a tiny raw score
+range cannot dominate or disappear. The weights come from ``configs/models.yaml``;
+the per-member legit-score reference and the resulting threshold are frozen on
+validation data and written into the artifact.
 """
 
 from __future__ import annotations
@@ -18,10 +20,11 @@ from ghostwire.models.base import Detector
 
 ARTIFACT = "model.json"
 FUSION_RULES: tuple[str, ...] = ("weighted", "max", "any")
+REFERENCE_QUANTILES = 1001
 
 
 class EnsembleDetector(Detector):
-    """Fraud score = weighted sum of standardised member scores."""
+    """Fraud score = weighted sum of percentile-normalised member scores."""
 
     name = "ensemble"
     kind = "supervised"
@@ -45,36 +48,51 @@ class EnsembleDetector(Detector):
         self.member_thresholds = {
             k: float(v) for k, v in (member_thresholds or {}).items() if k in self.members
         }
+        self.references: dict[str, np.ndarray] = {}
+        # Legacy z-score calibration, kept so old artifacts still load and score.
         self.centres: dict[str, float] = {}
         self.scales: dict[str, float] = {}
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> EnsembleDetector:
-        """Calibrate member scores on the legitimate rows of ``X``.
+        """Calibrate member percentile references on the legitimate rows of ``X``.
 
         Members are assumed to be already trained; nothing about their weights is
-        learned from labels here.
+        learned from labels here. The full sorted legit score array is reduced to
+        a fixed quantile grid so the artifact stays small.
         """
         legit = X[np.asarray(y) == 0]
         if legit.shape[0] < 16:
             raise ValueError("not enough legitimate rows to calibrate the ensemble")
+        grid = np.linspace(0.0, 1.0, REFERENCE_QUANTILES)
         for name in self.weights:
-            member_scores = self.members[name].score(legit)
-            centre = float(np.median(member_scores))
-            spread = float(np.subtract(*np.quantile(member_scores, [0.75, 0.25])))
-            self.centres[name] = centre
-            self.scales[name] = spread if spread > 1e-9 else max(float(np.std(member_scores)), 1e-9)
+            member_scores = np.asarray(self.members[name].score(legit), dtype=np.float64)
+            self.references[name] = np.sort(np.quantile(member_scores, grid))
+        self.centres = {}
+        self.scales = {}
         return self
 
     def member_scores(self, X: np.ndarray) -> dict[str, np.ndarray]:
         """Raw member scores (for reporting and attack diagnostics)."""
         return {name: member.score(X) for name, member in self.members.items()}
 
+    def _calibrate(self, name: str, raw: np.ndarray) -> np.ndarray:
+        """Map raw scores to percentile rank among legit calibration scores."""
+        reference = self.references.get(name)
+        if reference is not None and reference.size:
+            return np.searchsorted(reference, raw, side="right") / float(reference.size)
+        if name in self.centres:
+            centre = self.centres[name]
+            scale = self.scales.get(name, 1.0)
+            return (raw - centre) / scale
+        return raw
+
     def score(self, X: np.ndarray) -> np.ndarray:
         """Combined fraud score (higher == more suspicious).
 
-        ``weighted`` is the calibrated weighted average; ``max`` takes the largest
-        calibrated member score; ``any`` returns 1.0 when any member is at or above
-        its own frozen threshold and 0.0 otherwise.
+        ``weighted`` is the weighted average of percentile-normalised member
+        scores; ``max`` takes the largest normalised member score; ``any`` returns
+        1.0 when any member is at or above its own frozen threshold and 0.0
+        otherwise.
         """
         raw_scores = {name: np.asarray(self.members[name].score(X), dtype=np.float64)
                       for name in self.weights}
@@ -85,11 +103,7 @@ class EnsembleDetector(Detector):
                     raise ValueError(f"any-flag fusion needs a threshold for {name}")
                 flagged |= raw >= self.member_thresholds[name]
             return flagged.astype(np.float64)
-        calibrated = {}
-        for name, raw in raw_scores.items():
-            centre = self.centres.get(name, float(np.median(raw)))
-            scale = self.scales.get(name, 1.0)
-            calibrated[name] = (raw - centre) / scale
+        calibrated = {name: self._calibrate(name, raw) for name, raw in raw_scores.items()}
         if self.mode == "max":
             return np.max(np.stack(list(calibrated.values()), axis=0), axis=0)
         total = np.zeros(X.shape[0], dtype=np.float64)
@@ -103,6 +117,9 @@ class EnsembleDetector(Detector):
         directory.mkdir(parents=True, exist_ok=True)
         payload = {
             "weights": self.weights,
+            "references": {
+                name: [float(v) for v in values] for name, values in self.references.items()
+            },
             "centres": self.centres,
             "scales": self.scales,
             "members": sorted(self.members),
@@ -126,8 +143,12 @@ class EnsembleDetector(Detector):
             mode=payload.get("mode", "weighted"),
             member_thresholds=payload.get("member_thresholds"),
         )
-        detector.centres = {k: float(v) for k, v in payload["centres"].items()}
-        detector.scales = {k: float(v) for k, v in payload["scales"].items()}
+        detector.references = {
+            name: np.asarray(values, dtype=np.float64)
+            for name, values in payload.get("references", {}).items()
+        }
+        detector.centres = {k: float(v) for k, v in payload.get("centres", {}).items()}
+        detector.scales = {k: float(v) for k, v in payload.get("scales", {}).items()}
         return detector
 
     def as_dict(self) -> dict[str, Any]:
@@ -136,6 +157,7 @@ class EnsembleDetector(Detector):
         payload["weights"] = self.weights
         payload["members"] = sorted(self.members)
         payload["mode"] = self.mode
+        payload["calibration"] = "percentile_rank_vs_legit_reference"
         if self.member_thresholds:
             payload["member_thresholds"] = self.member_thresholds
         return payload

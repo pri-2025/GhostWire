@@ -1,5 +1,7 @@
 ## Feature hardening
 
+Sample sizes: 5 test frauds; query budget 5; workers 6. The clean baseline uses the same attack setup, sample size and data as the hardened variants. Operating points: 1% val FPR, 0.2% val FPR on the validation split, plus the validation cost-optimal threshold. Thresholds are selected on validation only; test metrics and ASR are measured at those frozen thresholds.
+
 | Mutable feature | Mean |score change| | Median |score change| | Legitimate median |
 | --- | ---: | ---: | ---: |
 | error_orig | 0.8151 | 1.0000 | -69038.2891 |
@@ -13,9 +15,9 @@
 | hour_cos | 0.0028 | 0.0000 | -0.5000 |
 | hour_sin | 0.0015 | 0.0000 | -0.7071 |
 
-| Variant | Threshold | Test recall | Test FPR | Test precision | Test cost / 1k | Adaptive ASR detected |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| clean | 0.000003 | 0.9998 | 0.0102 | 0.2996 | 190.38 | 62.50% |
-| drop_top1 | 0.000013 | 0.9990 | 0.0019 | 0.6924 | 402.20 | 82.00% |
-| drop_top3 | 0.000216 | 0.9990 | 0.0018 | 0.7094 | 347.19 | 88.00% |
-| cap_top3 | 0.000024 | 0.9998 | 0.0019 | 0.7009 | 123.74 | 69.50% |
+| Variant | Cost-opt threshold | Test recall (cost-opt) | Test FPR (cost-opt) | Test precision | Test cost / 1k | Adaptive ASR (cost-opt) | Recall @ 1% val FPR | ASR @ 1% val FPR | Recall @ 0.2% val FPR | ASR @ 0.2% val FPR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| clean | 0.000024 | 0.9998 | 0.0019 | 0.7009 | 123.74 | 60.00% | 0.9998 | 40.00% | 0.9998 | 60.00% |
+| drop_top1 | 0.000013 | 0.9990 | 0.0019 | 0.6924 | 402.20 | 80.00% | 0.9998 | 80.00% | 0.9990 | 80.00% |
+| drop_top3 | 0.000216 | 0.9990 | 0.0018 | 0.7094 | 347.19 | 40.00% | 0.9998 | 0.00% | 0.9990 | 40.00% |
+| cap_top3 | 0.000024 | 0.9998 | 0.0019 | 0.7009 | 123.74 | 80.00% | 0.9998 | 80.00% | 0.9998 | 80.00% |

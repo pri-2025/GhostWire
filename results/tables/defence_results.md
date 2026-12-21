@@ -1,6 +1,6 @@
 ## Phase 2 slice: adversarial training of LightGBM
 
-Adaptive attack: `adaptive_hopskipjump`, query budget 25, 1,000 test frauds. Adversarial training examples: 1,000 training frauds.
+Adaptive attack: `adaptive_hopskipjump`, query budget 25, 1,000 test frauds. Adversarial training examples: 1,000 training frauds. Operating points: the clean baseline uses the frozen 1% validation-FPR threshold from `models_store/thresholds.json`; the adversarially trained model uses a validation min-expected-cost threshold.
 
 | Model | Threshold | Test PR-AUC | Test Recall | Test Precision | Test Recall @ 0.1% FPR | Test Cost / 1k | ASR (detected frauds) | ASR (all frauds) | Detected before |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

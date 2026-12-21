@@ -126,8 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {name:<17} pr_auc={metrics['val_pr_auc']:.4f} "
               f"roc_auc={metrics['val_roc_auc']:.4f} ({elapsed:.1f}s)")
 
-    # Ensemble: calibrate member scores on legitimate *training* rows only, so the
-    # validation split stays clean for threshold selection.
+    # Ensemble: calibrate member percentile references on legitimate *training*
+    # rows only, so the validation split stays clean for threshold selection.
     X_calib, y_calib = subsample_keep_frauds(
         X_train, y_train, int(models_cfg["training"]["ensemble_subsample_rows"])
     )
