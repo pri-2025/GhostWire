@@ -38,6 +38,7 @@ class GatewaySettings:
     threat_config: str = "configs/threat_model.yaml"
     data_config: str = "configs/data.yaml"
     defence_config: str = "configs/defence.yaml"
+    copilot_config: str = "configs/copilot.yaml"
 
     @classmethod
     def from_env(cls) -> GatewaySettings:
@@ -56,6 +57,9 @@ class GatewaySettings:
         settings.results_dir = os.environ.get("GHOSTWIRE_RESULTS_DIR", settings.results_dir)
         settings.attack_samples_path = os.environ.get(
             "GHOSTWIRE_ATTACK_SAMPLES", settings.attack_samples_path
+        )
+        settings.copilot_config = os.environ.get(
+            "GHOSTWIRE_COPILOT_CONFIG", settings.copilot_config
         )
         settings.api_keys = {
             "service": os.environ.get("GHOSTWIRE_SERVICE_KEY", DEFAULT_KEYS["service"]),

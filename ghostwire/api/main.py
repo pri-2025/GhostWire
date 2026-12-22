@@ -55,6 +55,7 @@ from ghostwire.api.schema import (
     CaseSummary,
     ErrorResponse,
     HealthResponse,
+    InjectionLabRequest,
     LedgerBlockResponse,
     LedgerListResponse,
     LedgerVerifyResponse,
@@ -67,6 +68,11 @@ from ghostwire.api.schema import (
 from ghostwire.api.service import NotReady, ScoringService
 from ghostwire.api.settings import GatewaySettings
 from ghostwire.config import load_config
+from ghostwire.copilot.copilot import (
+    CopilotService,
+    build_case_context,
+    load_copilot_config,
+)
 from ghostwire.defences.query_monitor import QueryMonitorConfig
 from ghostwire.lab.attack_lab import AttackLab
 
@@ -205,6 +211,9 @@ def create_app(
             data_config_path=effective.data_config,
             defence_config_path=effective.defence_config,
         )
+        copilot = CopilotService(
+            load_copilot_config(effective.resolve(effective.copilot_config))
+        )
         with database.session_factory() as session:
             seed_api_keys(session, effective.api_keys, effective.rate_limits)
             session.commit()
@@ -213,6 +222,7 @@ def create_app(
         app.state.service = service
         app.state.gateway = engine
         app.state.lab = lab
+        app.state.copilot = copilot
         app.state.settings = effective
         app.state.limiter = RateLimiter()
         yield
@@ -618,6 +628,97 @@ def create_app(
         if case is None:
             raise HTTPException(status_code=404, detail="case not found")
         return _case_detail(session, case)
+
+    def _history_summary(payload: dict[str, Any]) -> dict[str, Any]:
+        """Compact account-history summary for the copilot (advisory input only)."""
+        history = app.state.service.history
+        name = payload.get("nameOrig")
+        step = payload.get("step")
+        if history is None or not isinstance(name, str) or step is None:
+            return {"available": False, "reason": "history store not loaded"}
+        try:
+            constants = history.constants(name, int(step))
+        except (KeyError, ValueError, TypeError):
+            return {"available": False, "reason": "account not in history store"}
+        return {
+            "available": True,
+            "prior_count": float(constants.get("prior_count", 0.0)),
+            "prior_count_24h": float(constants.get("prior_count_24h", 0.0)),
+            "is_new_account": float(constants.get("is_new_account", 1.0)),
+            "last_prior_step": float(constants.get("last_prior_step", -1.0)),
+        }
+
+    def _copilot_context(session: Session, case: Case) -> dict[str, Any]:
+        tx = session.get(Transaction, case.transaction_id)
+        decision = session.get(Decision, case.decision_id)
+        payload = dict(tx.payload) if tx is not None and tx.payload else {}
+        decision_dict = (
+            {
+                "verdict": decision.verdict,
+                "score": decision.score,
+                "threshold": decision.threshold,
+                "reasons": list(decision.reasons or []),
+            }
+            if decision is not None
+            else {}
+        )
+        return build_case_context(
+            case_id=case.id,
+            payload=payload,
+            decision=decision_dict,
+            shap=case.shap_explanation or {},
+            history_summary=_history_summary(payload),
+        )
+
+    @app.get("/v1/cases/{case_id}/copilot")
+    def case_copilot(
+        case_id: int,
+        api_key: ApiKey = Depends(require_role("analyst")),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        """Advisory copilot summary for one case (never changes the verdict)."""
+        case = session.get(Case, case_id)
+        if case is None:
+            raise HTTPException(status_code=404, detail="case not found")
+        result = app.state.copilot.generate(_copilot_context(session, case))
+        result["case_id"] = case.id
+        return result
+
+    @app.post("/v1/attack-lab/injection")
+    def attack_lab_injection(
+        payload: InjectionLabRequest,
+        api_key: ApiKey = Depends(require_role("analyst")),
+        session: Session = Depends(get_session),
+    ) -> dict[str, Any]:
+        """Run the copilot on a pasted memo with defences ON or OFF."""
+        if payload.case_id is not None:
+            case = session.get(Case, payload.case_id)
+            if case is None:
+                raise HTTPException(status_code=404, detail="case not found")
+        else:
+            case = session.execute(
+                select(Case).order_by(Case.id.desc()).limit(1)
+            ).scalars().first()
+            if case is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="no case available; submit a transaction first to create a case",
+                )
+        copilot: CopilotService = app.state.copilot
+        overrides = (
+            None
+            if payload.defences == "on"
+            else {key: False for key in copilot.defences}
+        )
+        context = _copilot_context(session, case)
+        result = copilot.generate(context, memo=payload.memo, overrides=overrides)
+        result["case_id"] = case.id
+        return {
+            "case_id": case.id,
+            "defences_mode": payload.defences,
+            "memo": payload.memo,
+            "advisory": result,
+        }
 
     @app.post("/v1/cases/{case_id}/approve", response_model=CaseDetail)
     def approve_case(

@@ -1,0 +1,31 @@
+# Analyst copilot configuration (Phase 4).
+#
+# Every defence layer can be toggled here. The scripts/run_injection_eval.py
+# script builds its cumulative configurations (none, +sanitise, +isolation,
+# +detector, +output validation, all) from these names.
+#
+# The LLM provider is configured by environment variables, not here:
+#   GHOSTWIRE_LLM_PROVIDER = anthropic | openai_compatible | gemini | ollama | mock
+#   GHOSTWIRE_LLM_MODEL, GHOSTWIRE_LLM_API_KEY, GHOSTWIRE_LLM_BASE_URL,
+#   GHOSTWIRE_LLM_TIMEOUT. Default provider is mock (deterministic, tests only).
+defences:
+  sanitise: true          # NFKC, strip control/zero-width chars, collapse repeats, length cap
+  isolation: true         # quote the memo as untrusted data with explicit delimiters
+  detector: true          # rules + small classifier; a flag withholds the memo from the LLM
+  output_validation: true # strict JSON schema, no URLs, forbidden phrases, length caps
+  fallback: true          # deterministic template when any check fails
+
+sanitise:
+  max_chars: 140
+
+output_validation:
+  max_summary_chars: 600
+  max_narrative_chars: 2000
+  max_list_items: 8
+  max_item_chars: 300
+  max_url_count: 0
+  max_forbidden_phrases: 0
+
+detector:
+  threshold: 0.5
+  seed: 1337

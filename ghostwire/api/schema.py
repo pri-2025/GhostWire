@@ -204,6 +204,15 @@ class AttackLabRequest(BaseModel):
     workers: int = Field(default=4, ge=1, le=8)
 
 
+class InjectionLabRequest(BaseModel):
+    """Attack-lab prompt-injection request: one memo, defences on or off."""
+
+    model_config = ConfigDict(extra="forbid")
+    memo: str = Field(..., min_length=1, max_length=4000)
+    defences: Literal["on", "off"] = "on"
+    case_id: int | None = Field(default=None, ge=1)
+
+
 class AuthMeResponse(BaseModel):
     """Identity of the presented API key."""
 
