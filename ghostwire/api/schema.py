@@ -29,6 +29,11 @@ class TransactionRequest(BaseModel):
     nameDest: str = Field(..., min_length=1, max_length=64)
     oldbalanceDest: float = Field(..., ge=0.0, le=1e13)
     newbalanceDest: float = Field(..., ge=0.0, le=1e13)
+    memo: str | None = Field(
+        default=None,
+        max_length=140,
+        description="Free-text remittance info (ISO 20022 RmtInf/Ustrd). Never a detector feature.",
+    )
 
 
 class ScoreResponse(BaseModel):
@@ -108,6 +113,7 @@ class TransactionSummary(BaseModel):
     amount: float
     type: str
     name_orig: str
+    memo: str | None = None
     monitor_flagged: bool
     model_version: str
     model_sha256: str

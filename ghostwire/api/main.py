@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -31,6 +31,14 @@ from ghostwire.api.db import (
 )
 from ghostwire.api.explain import shap_explanation
 from ghostwire.api.gateway import APPROVE, BLOCK, REVIEW, GatewayEngine
+from ghostwire.api.iso20022 import (
+    MAX_XML_BYTES,
+    Iso20022Error,
+    Iso20022MissingFieldError,
+    Iso20022TooLargeError,
+    parse_pacs008,
+    to_transaction_payload,
+)
 from ghostwire.api.ledger import (
     LedgerError,
     LedgerSigner,
@@ -375,27 +383,15 @@ def create_app(
             rate_limit_per_min=api_key.rate_limit_per_min,
         )
 
-    @app.post(
-        "/v1/transactions",
-        response_model=TransactionDecisionResponse,
-        responses={
-            400: {"model": ErrorResponse},
-            401: {"model": ErrorResponse},
-            403: {"model": ErrorResponse},
-            429: {"model": ErrorResponse},
-            503: {"model": ErrorResponse},
-        },
-    )
-    def create_transaction(
-        request: TransactionRequest,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-        api_key: ApiKey = Depends(require_role("service")),
-        session: Session = Depends(get_session),
+    def _submit_transaction(
+        session: Session,
+        raw: dict[str, Any],
+        idempotency_key: str | None,
+        api_key: ApiKey,
     ) -> TransactionDecisionResponse:
-        """Score, persist and decide one transaction (APPROVE / REVIEW / BLOCK)."""
+        """Score, persist and decide one validated raw payload."""
         engine: GatewayEngine = app.state.gateway
-        gate = engine.lock
-        with gate:
+        with engine.lock:
             if idempotency_key:
                 existing = session.execute(
                     select(Transaction).where(
@@ -405,7 +401,6 @@ def create_app(
                 ).scalar_one_or_none()
                 if existing is not None:
                     return _transaction_response(session, existing, replayed=True)
-            raw = request.model_dump()
             try:
                 result = engine.evaluate(
                     raw, identity=f"api_key:{api_key.id}:{raw['nameOrig']}"
@@ -416,6 +411,7 @@ def create_app(
                 api_key_id=api_key.id,
                 idempotency_key=idempotency_key,
                 payload=raw,
+                memo=raw.get("memo"),
                 tx_hash=result["tx_hash"],
                 verdict=result["verdict"],
                 score=result["score"],
@@ -473,6 +469,61 @@ def create_app(
             ledger_block_index=ledger_block_index,
         )
 
+    @app.post(
+        "/v1/transactions",
+        response_model=TransactionDecisionResponse,
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+            429: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
+        },
+    )
+    def create_transaction(
+        request: TransactionRequest,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        api_key: ApiKey = Depends(require_role("service")),
+        session: Session = Depends(get_session),
+    ) -> TransactionDecisionResponse:
+        """Score, persist and decide one transaction (APPROVE / REVIEW / BLOCK)."""
+        return _submit_transaction(session, request.model_dump(), idempotency_key, api_key)
+
+    @app.post(
+        "/v1/transactions/iso20022",
+        response_model=TransactionDecisionResponse,
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+            429: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
+        },
+    )
+    async def create_transaction_iso20022(
+        request: Request,
+        step: int = Query(default=1, ge=1, le=100_000),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+        api_key: ApiKey = Depends(require_role("service")),
+        session: Session = Depends(get_session),
+    ) -> TransactionDecisionResponse:
+        """Parse a pacs.008 XML message and run it through the decision pipeline."""
+        body = await request.body()
+        try:
+            parsed = parse_pacs008(body, max_bytes=MAX_XML_BYTES)
+        except Iso20022TooLargeError as error:
+            raise HTTPException(status_code=413, detail=str(error)) from error
+        except Iso20022MissingFieldError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except Iso20022Error as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        raw = to_transaction_payload(parsed, step=step)
+        validated = TransactionRequest(**raw).model_dump()
+        return _submit_transaction(session, validated, idempotency_key, api_key)
+
     @app.get("/v1/transactions", response_model=list[TransactionSummary])
     def list_transactions(
         limit: int = Query(default=50, ge=1, le=500),
@@ -503,6 +554,7 @@ def create_app(
                     amount=float(payload.get("amount", 0.0)),
                     type=str(payload.get("type", "")),
                     name_orig=str(payload.get("nameOrig", "")),
+                    memo=row.memo,
                     monitor_flagged=bool(row.monitor_flagged),
                     model_version=row.model_version,
                     model_sha256=row.model_sha256,
