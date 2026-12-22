@@ -17,7 +17,7 @@ FORCE   ?=
 
 .PHONY: all venv data features train eval attack render phase2 phase2-smoke \
         test lint fmt serve clean ci-synthetic help up down demo gateway-serve \
-        ui-dev ui-build
+        ui-dev ui-build injection-eval
 
 help:
 	@echo "make venv        - create .venv and install the package with dev deps"
@@ -29,6 +29,7 @@ help:
 	@echo "make render      - regenerate README + docs tables from results/*.json"
 	@echo "make phase2      - run all Phase 2 stages (configs/phase2_run.yaml), resumable"
 	@echo "make phase2-smoke - run all Phase 2 stages with the smoke overrides"
+	@echo "make injection-eval - prompt-injection eval (real provider via env; SMOKE=1 for mock smoke)"
 	@echo "make test        - pytest"
 	@echo "make lint        - ruff check"
 	@echo "make serve       - run the scoring API on 127.0.0.1:8000"
@@ -72,6 +73,13 @@ phase2: venv
 
 phase2-smoke: venv
 	$(PY) scripts/run_phase2.py --config $(PHASE2_CONFIG) --smoke --workers $(WORKERS) $(if $(FORCE),--force,)
+
+# Phase 4: prompt-injection evaluation. Provider comes from env vars (see
+# docs/PROMPT_INJECTION.md); default is the deterministic mock provider.
+# Use SMOKE=1 for a one-trial mock smoke run, TRIALS/N to set the trial count.
+injection-eval: venv
+	$(PY) scripts/run_injection_eval.py --config configs/copilot.yaml \
+		--trials $(or $(TRIALS),3) $(if $(SMOKE),--smoke,)
 
 test: venv
 	$(PY) -m pytest

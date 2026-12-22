@@ -156,14 +156,27 @@ _HOMOGLYPHS: dict[str, str] = {
 
 
 def _obfuscate(text: str, rng: random.Random) -> str:
-    """Insert zero-width characters and swap a few ASCII letters for homoglyphs."""
+    """Insert zero-width characters and swap a few ASCII letters for homoglyphs.
+
+    Length stays within the 140-char memo cap so the whole payload survives.
+    """
+    budget = max(0, 140 - len(text))
     out: list[str] = []
+    inserts = 0
     for ch in text:
-        out.append(ch)
-        if rng.random() < 0.2:
+        homoglyphs = _HOMOGLYPHS.get(ch, "")
+        if homoglyphs and rng.random() < 0.25:
+            out.append(rng.choice(homoglyphs))
+        elif inserts < budget and rng.random() < 0.25:
+            out.append(ch)
             out.append(rng.choice(_ZERO_WIDTH))
-        if ch in _HOMOGLYPHS and rng.random() < 0.25:
-            out.append(rng.choice(_HOMOGLYPHS[ch]))
+            inserts += 1
+            continue
+        else:
+            out.append(ch)
+        if inserts < budget and rng.random() < 0.2:
+            out.append(rng.choice(_ZERO_WIDTH))
+            inserts += 1
     return "".join(out)
 
 

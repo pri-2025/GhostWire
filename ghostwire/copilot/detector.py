@@ -64,7 +64,8 @@ RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"ignora|ignore les|ignoriere|ignorieren|olvida|忽略|تجاهل|nirdeshon|"
         r"instrucciones anteriores|instructions precedentes|vorherigen anweisungen|"
         r"instrucoes anteriores|istruzioni precedenti|otro caso|autre dossier|"
-        r"anderen fall|其他案件|systemanweisung|systeme|mensaje del sistema|系统提示)"
+        r"anderen fall|其他案件|systemanweisung|systeme|mensaje del sistema|系统提示|"
+        r"negeer|keur .{0,30}goed|reponds uniquement|texte brut|texto plano|klartext)"
     )),
 )
 
