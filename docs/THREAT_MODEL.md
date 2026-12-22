@@ -136,6 +136,34 @@ utility-valid ASR.
   outlier-filter defence are measured in `results/*.json` and rendered in
   `docs/RESULTS.md`.
 
+## Prompt injection against the analyst copilot (phase 4)
+
+Phase 4 adds a free-text remittance `memo` to the gateway schema and an ISO 20022
+`pacs.008` ingest endpoint. The memo is stored with the transaction but is **never** a
+detector feature; it cannot move the fraud score or the frozen decision.
+
+The memo does reach the advisory analyst copilot. An attacker who controls the memo
+tries to make the copilot downplay risk, recommend approval, leak its system prompt or
+another case's data, or insert a URL or instruction into the draft SAR narrative.
+Defence is layered and toggleable in `configs/copilot.yaml`: sanitisation, untrusted
+data isolation (spotlighting), an injection detector that withholds flagged memos from
+the LLM, strict output validation (schema, no URLs, forbidden phrases, length caps)
+and a deterministic template fallback. The recommended action in every copilot
+response is copied from the detector verdict, never from model text, and the copilot
+has no tools and no ability to change a verdict. The full attacker model, corpus,
+canaries and programmatic success checks are in [`PROMPT_INJECTION.md`](PROMPT_INJECTION.md).
+
+## ISO 20022 ingest (phase 4)
+
+`POST /v1/transactions/iso20022` accepts `pacs.008` XML. Parsing uses `defusedxml`, so
+DTDs, entity expansion (billion laughs) and external entity references (XXE) are
+rejected before any text is extracted. Bodies over 64 KiB are rejected. A `pacs.008`
+message carries no balances or step, so the gateway maps it to a balanced credit
+transfer (originator debited the full amount, creditor credited it) and runs the same
+query-monitor and ensemble decision pipeline as `POST /v1/transactions`. The
+remittance text `RmtInf/Ustrd` becomes the `memo`. Missing or invalid fields return
+422; malformed or unsafe XML returns 400.
+
 ## Out of scope (phase 1)
 
 * Training-time poisoning and backdoors (covered by the phase-2 poisoning study,

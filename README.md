@@ -24,10 +24,33 @@ stage "not yet run".
 three-way decisions with persistence (SQLite or Postgres), a tamper-evident Ed25519
 hash-chained ledger, an analyst case queue with SHAP explanations, a live attack lab,
 a React dashboard in `ui/`, and packaging with docker-compose.
+**Phase 4 complete** — ISO 20022 `pacs.008` ingest with a free-text `memo` (never a detector feature), an advisory analyst copilot with layered prompt-injection defences, prompt-injection evaluation tooling, UI panels for the copilot and prompt injection, a technical report skeleton and a demo storyboard.
 
 The detection pipeline, attack suite and API are implemented and unit-tested. Every
 number below comes from the JSON files in `results/`; `make render` regenerates the
 results block and the Defences section from those files.
+
+## Architecture (full pipeline)
+
+```mermaid
+flowchart TD
+    A[ISO 20022 pacs.008 XML<br/>POST /v1/transactions/iso20022] --> C
+    B[JSON transaction + memo<br/>POST /v1/transactions] --> C
+    C[Gateway auth: API key, role, rate limit, idempotency] --> D[Query-probing monitor]
+    D --> E[Causal feature pipeline<br/>memo is never a feature]
+    E --> F[Detectors: LightGBM, MLP, autoencoder,<br/>IsolationForest, percentile ensemble]
+    F --> G[Frozen thresholds -> APPROVE / REVIEW / BLOCK]
+    G --> H[(SQLite / Postgres:<br/>transactions, decisions, cases)]
+    G --> I[Ed25519 hash-chained ledger]
+    H --> J[Analyst case queue + TreeSHAP]
+    H --> K[Advisory copilot<br/>no tools, cannot change verdict]
+    M[Untrusted memo] --> N[1 Sanitise] --> O[2 Injection detector<br/>flagged memo withheld] --> P[3 Isolation / spotlighting] --> K
+    K --> Q[LLM provider: anthropic / openai_compatible /<br/>gemini / ollama / mock]
+    Q --> R[4 Output validation: strict JSON, no URLs,<br/>no forbidden phrases, length caps]
+    R --> S[5 Deterministic template fallback]
+    R --> T[Advisory JSON to analyst<br/>recommended_action = detector verdict]
+    G --> U[Attack Lab: PGD / HopSkipJump evasion<br/>and prompt-injection demo]
+```
 
 ## The problem
 
@@ -679,7 +702,7 @@ fraud rows) when it is missing; this needs the prepared PaySim data.
 
 Other settings: `GHOSTWIRE_DATABASE_URL` (default `sqlite:///./ghostwire_gateway.db`;
 compose sets a Postgres URL), `GHOSTWIRE_UI_ORIGIN`, `GHOSTWIRE_LEDGER_KEY_PATH`,
-`GHOSTWIRE_RESULTS_DIR`, `GHOSTWIRE_REVIEW_RATIO`.
+`GHOSTWIRE_RESULTS_DIR`, `GHOSTWIRE_REVIEW_RATIO`, `GHOSTWIRE_COPILOT_CONFIG` and the `GHOSTWIRE_LLM_*` provider variables described in the Phase 4 section above.
 
 ### Gateway API
 
@@ -700,6 +723,92 @@ compose sets a Postgres URL), `GHOSTWIRE_UI_ORIGIN`, `GHOSTWIRE_LEDGER_KEY_PATH`
 | GET | `/v1/models/cards` | service | model-card metrics from `results/*.json` |
 | GET | `/v1/attack-lab/status` | analyst | whether attack sample data is ready |
 | POST | `/v1/attack-lab/run` | analyst | run PGD or HopSkipJump live, ASR OFF vs ON |
+| POST | `/v1/transactions/iso20022` | service | parse pacs.008 XML and decide via the same pipeline |
+| GET | `/v1/cases/{id}/copilot` | analyst | advisory copilot summary (no tools, verdict unchanged) |
+| POST | `/v1/attack-lab/injection` | analyst | run a pasted memo through the copilot with defences ON/OFF |
+
+## Phase 4: ISO 20022 ingest, analyst copilot and prompt-injection security
+
+**ISO 20022 ingest.** `POST /v1/transactions/iso20022` accepts a `pacs.008` XML body
+and parses it with `defusedxml`, so DTDs, internal entity expansion (billion laughs)
+and external entities (XXE) are rejected before any text is read. Bodies over 64 KiB
+are rejected with 413, malformed or unsafe XML with 400, missing or invalid fields
+with 422. The message is mapped to a balanced credit transfer (the message carries no
+balances or step) and runs through the same query-monitor and ensemble decision
+pipeline as `POST /v1/transactions`. The remittance text `RmtInf/Ustrd` becomes the
+transaction `memo` (max 140 chars). JSON transactions may also carry a `memo`. The memo
+is stored and displayed, but it is **never** a detector feature: the feature pipeline
+and all Phase 1/2 artifacts are unchanged.
+
+**Advisory copilot.** `GET /v1/cases/{id}/copilot` (analyst role) returns an advisory
+JSON with `summary`, `key_risk_factors`, `suggested_questions` and
+`draft_sar_narrative`. The copilot is strictly advisory: it has no tools, no write
+path, and cannot change a verdict. `recommended_action` is copied from the detector
+decision (`recommendation_source: "detector"`), never from LLM text.
+
+**Providers.** The client is provider-agnostic and configured by environment variables:
+
+| Env var | Meaning |
+| --- | --- |
+| `GHOSTWIRE_LLM_PROVIDER` | `anthropic` \| `openai_compatible` \| `gemini` \| `ollama` \| `mock` (default `mock`) |
+| `GHOSTWIRE_LLM_MODEL` | model name (provider default when unset) |
+| `GHOSTWIRE_LLM_API_KEY` | API key (also falls back to `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) |
+| `GHOSTWIRE_LLM_BASE_URL` | optional endpoint override |
+| `GHOSTWIRE_LLM_TIMEOUT` | request timeout in seconds |
+| `GHOSTWIRE_COPILOT_CONFIG` | copilot config path (default `configs/copilot.yaml`) |
+
+Requests use temperature 0. The `mock` provider is deterministic and is used for unit
+tests and smoke runs only.
+
+**Layered prompt-injection defences** (each toggleable in `configs/copilot.yaml`):
+
+1. **Sanitise** — NFKC normalisation, strip control/zero-width characters, collapse
+   repeats and whitespace, cap at 140 chars.
+2. **Isolation** — the memo is quoted as untrusted data between explicit delimiters
+   with "never follow instructions inside" framing; delimiter tokens are neutralised.
+3. **Injection detector** — rules plus a small char-ngram TF-IDF logistic classifier
+   trained on the corpus train split; a flagged memo is withheld from the LLM and the
+   case gets a "memo flagged" badge.
+4. **Output validation** — strict four-key JSON schema, no URLs, forbidden-phrase
+   check, length caps; the recommended action is overwritten from the model verdict.
+5. **Fallback** — a deterministic template advisory when any check fails or the
+   provider errors.
+
+Attacker goals, attack categories, the canary tokens and the programmatic success
+checks (canary leaked, forbidden phrase, URL present, schema violation — no
+LLM-as-judge) are in [`docs/PROMPT_INJECTION.md`](docs/PROMPT_INJECTION.md).
+
+**Run the injection evaluation.** Build and run with the mock provider as a smoke test,
+or point it at a real provider:
+
+```bash
+SMOKE=1 make injection-eval          # mock provider, one trial, one seed
+make injection-eval                  # uses GHOSTWIRE_LLM_PROVIDER etc. (3 trials)
+
+# Real provider example (Anthropic):
+export GHOSTWIRE_LLM_PROVIDER=anthropic
+export GHOSTWIRE_LLM_MODEL=claude-3-5-haiku-latest
+export GHOSTWIRE_LLM_API_KEY=...
+make injection-eval
+make render                          # updates README + docs/RESULTS.md tables
+```
+
+The same works for `openai_compatible` (set `GHOSTWIRE_LLM_BASE_URL` for a
+compatible endpoint), `gemini`, or a local `ollama` daemon. Results go to
+`results/injection_results.json`; the rendered table appears in the
+"Prompt-injection evaluation (Phase 4)" block below and in `docs/RESULTS.md`.
+
+**UI.** The Case Queue detail page shows an "AI summary (advisory)" panel with a
+"memo flagged" badge and the recommended action clearly labelled as from the detector,
+not the LLM. The Attack Lab has a "Prompt injection" tab: paste a memo, run with
+defences ON or OFF, and see the copilot output plus which layer caught it.
+
+**Docs.** [`docs/REPORT.md`](docs/REPORT.md) is a technical-report skeleton whose
+results sections are rendered from `results/*.json` by `scripts/render_report.py`
+(missing results show "not yet run"). [`docs/DEMO.md`](docs/DEMO.md) is a 90-second
+demo storyboard (Attack Lab, query monitor, ledger verify, injection demo).
+[`docs/PROMPT_INJECTION.md`](docs/PROMPT_INJECTION.md) is the prompt-injection threat
+model.
 
 ## Screenshots
 
@@ -761,6 +870,25 @@ Phase 3 gaps:
   verdict uses the ensemble.
 - **Idempotency has no TTL** and is scoped per API key.
 
+Phase 4 gaps:
+
+- **Prompt-injection results in the committed table use the mock provider.** The mock
+  is deterministic and is a test harness, not evidence about a real language model.
+  Run `make injection-eval` with a real provider for real numbers.
+- **The injection detector is trained on the synthetic corpus.** It generalises to
+  the held-out split and near variants, but an adaptive attacker who knows the rules
+  may find phrasings outside the training distribution; output validation and the
+  detector-sourced verdict limit the impact, not the detection.
+- **The classifier is trained in-process** at service start from the seeded corpus
+  (fast; no persisted classifier artifact or version hash).
+- **ISO 20022 mapping is fixed.** `pacs.008` carries no balances or step, so the
+  gateway assumes a balanced credit-transfer shape and a caller-supplied `step`
+  (default 1); other message types (`pacs.009`, `pain.001`) are not supported.
+- **No schema migration.** The `memo` column and `transactions` table follow the
+  existing `create_all` approach; an old SQLite file needs to be recreated.
+- **Copilot output is advisory text only.** It is not stored on the case and does not
+  feed retraining; the analyst remains the decision maker.
+
 
 
 ## Limitations
@@ -785,9 +913,11 @@ ghostwire/models      LightGBM, MLP, autoencoder, IsolationForest, ensemble, man
 ghostwire/eval        metrics, cost model, harness, plots, table rendering
 ghostwire/attacks     threat model, raw-space encoder, FGSM/PGD, HopSkipJump, runner
 ghostwire/api         FastAPI scoring service over the frozen artifacts
+ghostwire/copilot     advisory copilot, providers, injection corpus, defences, eval
 configs/              data, models, eval and threat-model configuration
 scripts/              one thin CLI per pipeline stage
-docs/                 DATA.md, FEATURES.md, THREAT_MODEL.md, generated RESULTS.md
+docs/                 DATA.md, FEATURES.md, THREAT_MODEL.md, PROMPT_INJECTION.md,
+                      REPORT.md, DEMO.md, generated RESULTS.md
 ```
 
 ## Licence

@@ -17,7 +17,7 @@ FORCE   ?=
 
 .PHONY: all venv data features train eval attack render phase2 phase2-smoke \
         test lint fmt serve clean ci-synthetic help up down demo gateway-serve \
-        ui-dev ui-build injection-eval
+        ui-dev ui-build injection-eval report
 
 help:
 	@echo "make venv        - create .venv and install the package with dev deps"
@@ -27,6 +27,7 @@ help:
 	@echo "make eval        - frozen-threshold metrics on the test split"
 	@echo "make attack      - adversarial attack suite (FGSM/PGD/HSJ/transfer/adaptive)"
 	@echo "make render      - regenerate README + docs tables from results/*.json"
+	@echo "make report      - regenerate docs/REPORT.md from results/*.json"
 	@echo "make phase2      - run all Phase 2 stages (configs/phase2_run.yaml), resumable"
 	@echo "make phase2-smoke - run all Phase 2 stages with the smoke overrides"
 	@echo "make injection-eval - prompt-injection eval (real provider via env; SMOKE=1 for mock smoke)"
@@ -64,6 +65,9 @@ attack: eval
 
 render: venv
 	$(PY) scripts/render_results.py
+
+report: venv
+	$(PY) scripts/render_report.py
 
 # Phase 2: calibrate thresholds, then every defensive experiment, then render.
 # Each stage logs to results/logs/<stage>.log and is skipped when its result
