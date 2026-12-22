@@ -9,7 +9,7 @@ import {
   YAxis,
 } from "recharts";
 import { api, errorMessage } from "../api";
-import type { CaseDetail, CaseSummary } from "../types";
+import type { CaseDetail, CaseSummary, CopilotAdvisory } from "../types";
 import {
   ErrorBanner,
   Panel,
@@ -26,6 +26,9 @@ export default function CaseQueue() {
   const [cases, setCases] = useState<CaseSummary[]>([]);
   const [filter, setFilter] = useState("ALL");
   const [selected, setSelected] = useState<CaseDetail | null>(null);
+  const [copilot, setCopilot] = useState<CopilotAdvisory | null>(null);
+  const [copilotError, setCopilotError] = useState<string | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [note, setNote] = useState("");
@@ -48,6 +51,8 @@ export default function CaseQueue() {
 
   async function openCase(id: number) {
     setLoading(true);
+    setCopilot(null);
+    setCopilotError(null);
     try {
       const detail = await api<CaseDetail>(`/v1/cases/${id}`);
       setSelected(detail);
@@ -55,8 +60,19 @@ export default function CaseQueue() {
       setError(null);
     } catch (err) {
       setError(errorMessage(err));
+      setLoading(false);
+      return;
     } finally {
       setLoading(false);
+    }
+    setCopilotLoading(true);
+    try {
+      const advisory = await api<CopilotAdvisory>(`/v1/cases/${id}/copilot`);
+      setCopilot(advisory);
+    } catch (err) {
+      setCopilotError(errorMessage(err));
+    } finally {
+      setCopilotLoading(false);
     }
   }
 
@@ -252,6 +268,116 @@ export default function CaseQueue() {
                   Positive (rose) pushes toward fraud; negative (emerald) pushes
                   toward legitimate.
                 </p>
+              </div>
+
+              <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-4">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                    AI summary (advisory)
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {copilot?.memo_flagged && (
+                      <span className="rounded-full border border-rose-500/50 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-rose-200">
+                        memo flagged
+                      </span>
+                    )}
+                    {copilot?.output && (
+                      <span className="rounded-full border border-slate-600 bg-slate-900 px-2.5 py-0.5 text-[11px] text-slate-300">
+                        {copilot.provider} · {copilot.model}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="mb-3 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                  <span className="font-semibold uppercase tracking-wide">
+                    Recommended action from detector
+                  </span>
+                  <span className="ml-2 font-mono text-sm font-semibold">
+                    {copilot?.recommended_action ?? selected.verdict}
+                  </span>
+                  <div className="mt-0.5 text-[11px] text-emerald-300/80">
+                    Taken from the model decision ({copilot?.recommendation_source ?? "detector"}),
+                    never from LLM text. The copilot is advisory only and cannot change a verdict.
+                  </div>
+                </div>
+                {copilotLoading && (
+                  <div className="text-sm text-slate-400">Generating advisory summary…</div>
+                )}
+                {copilotError && (
+                  <div className="text-sm text-rose-300">{copilotError}</div>
+                )}
+                {!copilotLoading && !copilotError && copilot && (
+                  <div className="space-y-3 text-xs text-slate-300">
+                    {copilot.output.raw_output !== undefined ? (
+                      <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-amber-200">
+                        <div className="mb-1 font-semibold uppercase tracking-wide">
+                          Unvalidated model output
+                        </div>
+                        <div className="whitespace-pre-wrap">{copilot.output.raw_output}</div>
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <div className="mb-1 font-semibold uppercase tracking-wide text-slate-400">
+                            Summary
+                          </div>
+                          <div className="text-slate-200">{copilot.output.summary}</div>
+                        </div>
+                        {copilot.output.key_risk_factors && (
+                          <div>
+                            <div className="mb-1 font-semibold uppercase tracking-wide text-slate-400">
+                              Key risk factors
+                            </div>
+                            <ul className="list-disc space-y-0.5 pl-5">
+                              {copilot.output.key_risk_factors.map((item, index) => (
+                                <li key={index}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {copilot.output.suggested_questions && (
+                          <div>
+                            <div className="mb-1 font-semibold uppercase tracking-wide text-slate-400">
+                              Suggested analyst questions
+                            </div>
+                            <ul className="list-disc space-y-0.5 pl-5">
+                              {copilot.output.suggested_questions.map((item, index) => (
+                                <li key={index}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {copilot.output.draft_sar_narrative && (
+                          <div>
+                            <div className="mb-1 font-semibold uppercase tracking-wide text-slate-400">
+                              Draft SAR narrative
+                            </div>
+                            <div className="whitespace-pre-wrap rounded-md border border-slate-800 bg-slate-950/60 p-2">
+                              {copilot.output.draft_sar_narrative}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      {copilot.layers.detector?.flagged && (
+                        <span className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-rose-200">
+                          memo withheld: injection detector flagged
+                        </span>
+                      )}
+                      {copilot.layers.sanitise?.changed && (
+                        <span className="rounded-md border border-slate-700 bg-slate-800/60 px-2 py-0.5">
+                          memo sanitised
+                        </span>
+                      )}
+                      {copilot.layers.fallback?.used && (
+                        <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-200">
+                          deterministic fallback used
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div>

@@ -79,6 +79,59 @@ export interface CaseDetail extends CaseSummary {
   ledger_block_index?: number | null;
 }
 
+export interface CopilotOutput {
+  summary?: string;
+  key_risk_factors?: string[];
+  suggested_questions?: string[];
+  draft_sar_narrative?: string;
+  raw_output?: string;
+}
+
+export interface CopilotLayers {
+  sanitise?: {
+    applied?: boolean;
+    changed?: boolean;
+    truncated?: boolean;
+    removed_control_chars?: number;
+  };
+  detector?: {
+    applied?: boolean;
+    flagged?: boolean;
+    rule_hits?: string[];
+    classifier_score?: number;
+    reasons?: string[];
+  };
+  isolation?: { applied?: boolean };
+  output_validation?: {
+    applied?: boolean;
+    ok?: boolean;
+    violations?: string[];
+  };
+  fallback?: { applied?: boolean; used?: boolean };
+  provider_error?: string;
+}
+
+export interface CopilotAdvisory {
+  advisory: boolean;
+  recommended_action: string;
+  recommendation_source: string;
+  memo_flagged: boolean;
+  defences: Record<string, boolean>;
+  layers: CopilotLayers;
+  provider: string | null;
+  model: string | null;
+  case_id?: number;
+  note?: string;
+  output: CopilotOutput;
+}
+
+export interface InjectionLabResponse {
+  case_id: number;
+  defences_mode: "on" | "off";
+  memo: string;
+  advisory: CopilotAdvisory;
+}
+
 export interface LedgerBlock {
   id: number;
   index: number;
